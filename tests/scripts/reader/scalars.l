@@ -1,0 +1,15 @@
+nil
+true
+false
+42
+-7
+3u
+0xff
+1.5
+1e3
+#\a
+#\newline
+"hello\n"
+:key
+:sym/qualified
+foo

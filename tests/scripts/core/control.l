@@ -1,0 +1,5 @@
+(list (cond false :a true :b :else :c)
+      (cond false :a false :b)
+      (case 2 1 :one 2 :two :other)
+      (case 9 1 :one 2 :two :other)
+      (min 3 1 2) (max 3 1 2) (identity :x))

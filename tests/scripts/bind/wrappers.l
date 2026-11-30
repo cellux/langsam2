@@ -1,0 +1,5 @@
+(list (when-let [x 5] x)
+      (when-let [x nil] x)
+      (when-match [[a b] [1 2]] (+ a b))
+      (cond-let [x 5] x :none)
+      (cond-let [x nil] :a [y 6] y :none))

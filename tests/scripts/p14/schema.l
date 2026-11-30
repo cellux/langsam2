@@ -1,0 +1,7 @@
+(list (validate Int 5)
+      (coerce Int "42")
+      (coerce [:vector Int] ["1" "2"])
+      (coerce [:map [:age Int]] {:age "7"})
+      (valid? [:or Int String] "x")
+      (try (validate [:map [:name String] [:age Int]] {:name "ada" :age "old"})
+           (catch e (ex-message e))))

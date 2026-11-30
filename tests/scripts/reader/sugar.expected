@@ -1,0 +1,7 @@
+(quote a)
+(quasiquote b)
+(unquote c)
+(unquote-splicing d)
+(deref e)
+x/y
+x.y

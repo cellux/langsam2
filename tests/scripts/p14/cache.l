@@ -1,0 +1,6 @@
+(defmulti f (fn [x] x))
+(defmethod f :a [x] :first)
+(def r1 (f :a))
+(defmethod f :a [x] :second)
+(def r2 (f :a))
+(list r1 r2)
