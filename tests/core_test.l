@@ -197,7 +197,9 @@
 (assert (= (name :keyword) "keyword"))
 (assert (= (name 'sym) "sym"))
 (assert (= (symbol "x") 'x))
+(assert (= (symbol "ns/x") 'ns/x))
 (assert (= (keyword "y") :y))
+(assert (= (keyword "ns/y") :ns/y))
 
 ; ---------------------------------------------------------------------------
 ; 5. Collections, mutation, references, iteration
