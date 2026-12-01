@@ -92,3 +92,14 @@ The milestone is complete.
 - Added the `tuple` native constructor (`(tuple x...)`), mirroring `vector`, so
   `(= [1 2 3] (tuple 1 2 3) (Tuple @[1 2 3]))` holds. Documented alongside
   `list`/`vector` in `CORE.md`; added a test. Suite: 249 passing.
+
+### Rename: `set-ref` → `set-ref!`
+
+- Renamed the Langsam binding from `set-ref` to `set-ref!` for consistency with
+  the other surface mutators (`put!`, `del!`, `swap!`, `inc!`, `dec!`).
+- Updated the `set!` desugaring (`src/compiler.rs`), the native registration and
+  the `swap!` macro builder (`src/vm.rs`), `tests/core_test.l`, `CORE.md`, and
+  the milestone `PLAN.md`/`PHASES.md`. The Rust function remains
+  `native_set_ref` (Rust identifiers cannot contain `!`).
+- Earlier-milestone `DIARY.md`/`DECISIONS.md` entries are historical records and
+  were left unchanged; see the superseding decision below.

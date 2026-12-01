@@ -67,3 +67,13 @@ This file records the design decisions that shape the implementation across phas
 - **D-H4-2 — Struct hash includes the entry count.** The struct hash folds the
   type tag, the live entry count, and the order-independent accumulator, as
   specified in `PLAN.md` §2.4.
+
+## Superseding decision
+
+- **D-S1 — `set-ref` is renamed `set-ref!`.** The reference-write primitive now
+  carries the `!` mutation suffix, consistent with `put!`/`del!`/`swap!`/`inc!`/
+  `dec!`. This supersedes the `set-ref` spelling used in
+  `docs/20261130-initial-implementation/DECISIONS.md` (§ the mutation-operation
+  table and the `set!` semantics entry). The `deref`/`set-ref!` read/write pair
+  is now asymmetric in punctuation, but uniform with the rest of the mutation
+  surface.

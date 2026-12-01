@@ -331,7 +331,7 @@ base vector and vice versa, and slicing a slice keeps the same base.
 | `(swap! expr f & args)` | Evaluate `expr` once to a `Reference`, set it to `(f (deref expr) args...)`, and return the new value. |
 | `(inc! expr)` / `(dec! expr)` | `swap!` with `+ 1` / `- 1`. |
 
-`swap!`/`inc!`/`dec!` are macros over `set-ref`/`deref`; they operate on
+`swap!`/`inc!`/`dec!` are macros over `set-ref!`/`deref`; they operate on
 references. To rebind a plain binding use `set!`.
 
 ### Iteration

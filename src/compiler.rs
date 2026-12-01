@@ -1596,7 +1596,7 @@ impl<'v> Compiler<'v> {
             }
             return Ok(());
         }
-        let form = self.build_call_form("set-ref", &[target, args[1]]);
+        let form = self.build_call_form("set-ref!", &[target, args[1]]);
         self.compile_expr_into(form, dst)
     }
 

@@ -49,7 +49,7 @@ collection and protocol work in `docs/20261130-initial-implementation/`.
 - VM: `type_name`, `repr`, `len`, `get`, `contains?`, invocation, iteration,
   slicing, `sequence_*`, `copy`/`deepcopy`, `associative?`, `key-present?`,
   `apply`, constructors, records.
-- Immutable mutation paths (`put!`, `del!`, vector element writes, `set-ref`,
+- Immutable mutation paths (`put!`, `del!`, vector element writes, `set-ref!`,
   `gep`) raise an `immutable` error for Tuple/Struct.
 - Migrate the embedded core library, modules, and existing tests/scripts that
   mutate literal collections to `@[]`/`@{}`.

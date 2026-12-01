@@ -594,7 +594,7 @@ impl Vm {
         self.define_native("deepcopy", native_deepcopy);
         self.define_native("apply", native_apply);
         self.define_native("gep", native_gep);
-        self.define_native("set-ref", native_set_ref);
+        self.define_native("set-ref!", native_set_ref);
         self.define_native("deref", native_deref);
         self.define_native("iter", native_iter);
         self.define_native("next", native_next);
@@ -4293,7 +4293,7 @@ fn native_swap(vm: &mut Vm, args: &[Value]) -> Result<Value> {
     call_args.push(current);
     call_args.extend_from_slice(extra);
     let new_value = build_call_with_head(vm, function, &call_args);
-    let set_ref = build_call(vm, "set-ref", &[reference, new_value]);
+    let set_ref = build_call(vm, "set-ref!", &[reference, new_value]);
     let binding = vm.alloc_vector(vec![reference, place]);
     Ok(build_call(vm, "let", &[binding, set_ref]))
 }
@@ -6196,7 +6196,7 @@ mod tests {
     #[test]
     fn gep_and_set_ref_work_on_promoted_maps() {
         let source = "(let [m @{}] (each (fn [i] (put! m i i)) (range 35)) \
-                      (set-ref (gep m 7) :seven) \
+                      (set-ref! (gep m 7) :seven) \
                       (list (get m 7) (gep m 100)))";
         assert_eq!(eval_repr(source), "(:seven nil)");
     }

@@ -93,7 +93,7 @@
 
 ; Maps are mutable and preserve insertion order (see §5); `{...}` is an
 ; immutable `Struct`.
-(assert (= {:a 1 :b 2} {:a 1 :b 2}))
+(assert (= @{:a 1 :b 2} @{:a 1 :b 2}))
 (assert (= (len {:a 1 :b 2}) 2))
 
 ; --- quote and quasiquote sugar --------------------------------------------
@@ -247,6 +247,7 @@
   (assert (= (get m :b) 2))
   (assert (= (contains? m :a) true))
   (assert (= (del! m :a) 1))
+  (assert (= (contains? m :a) false))
   (assert (= m @{:b 2})))
 (assert (= ({:a 1} :a) 1))             ; structs are invokable
 (assert (= (:a {:a 1}) 1))             ; as are keywords
@@ -308,10 +309,10 @@
 (assert (= (buffer 1 2 3) (buffer 1 2 3)))
 
 ; References: `gep` returns a mutable reference into a map entry or vector
-; slot. `deref` (or `@`) reads it; `set-ref` writes through it, and
+; slot. `deref` (or `@`) reads it; `set-ref!` writes through it, and
 ; `swap!`/`inc!`/`dec!` update it by function application.
 (let [m @{:a 1}]
-  (set-ref (gep m :a) 42)
+  (set-ref! (gep m :a) 42)
   (assert (= (:a m) 42)))
 (let [m @{:a 1}]
   (swap! (gep m :a) + 5)

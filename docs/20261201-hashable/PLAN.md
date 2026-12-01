@@ -79,7 +79,7 @@ This document is the milestone specification for making hashing a Langsam protoc
 - `repr` preserves mutability and round-trips: `[1 2]`, `@[1 2]`, `{:a 1}`, and `@{:a 1}` represent Tuple, Vector, Struct, and Map respectively.
 - `copy` and `deepcopy` preserve the source collection kind. Explicit type constructors perform conversion instead.
 - `Tuple` and `Struct` constructors shallow-copy sequence/associative inputs. `Vector` and `Map` constructors produce mutable copies. Constructors must use the same key validation and duplicate-key rules as their target collections.
-- Mutation paths including `put!`, `del!`, vector element writes, and `set-ref` reject Tuple/Struct targets with an `immutable` exception.
+- Mutation paths including `put!`, `del!`, vector element writes, and `set-ref!` reject Tuple/Struct targets with an `immutable` exception.
 
 ## 3. Implementation design
 
