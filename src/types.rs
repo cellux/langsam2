@@ -44,9 +44,11 @@ impl Vm {
             "Keyword",
             "Cons",
             "Vector",
+            "Tuple",
             "VectorSlice",
             "StringSlice",
             "Map",
+            "Struct",
             "Buffer",
             "Function",
             "Native",
@@ -215,6 +217,17 @@ impl Vm {
                 })?;
                 Ok(self.alloc_vector(items))
             }
+            "Tuple" => {
+                let items = self.sequence_items(arg).ok_or_else(|| {
+                    Error::exception(
+                        "type",
+                        format!("cannot convert a {} to a Tuple", self.type_name(arg)),
+                    )
+                })?;
+                Ok(self.alloc_tuple(items))
+            }
+            "Map" => self.convert_map(arg),
+            "Struct" => self.convert_struct(arg),
             "Buffer" => convert_buffer(self, arg),
             "Symbol" => convert_named(self, arg, false),
             "Keyword" => convert_named(self, arg, true),
@@ -222,6 +235,59 @@ impl Vm {
             _ => Err(Error::exception(
                 "type",
                 format!("cannot construct a {name}"),
+            )),
+        }
+    }
+
+    /// Convert an associative value to a mutable `Map`, validating keys.
+    fn convert_map(&mut self, arg: Value) -> Result<Value> {
+        let entries = self.associative_entries(arg, "Map")?;
+        self.build_map(entries)
+    }
+
+    /// Convert an associative value to an immutable `Struct`, validating keys.
+    fn convert_struct(&mut self, arg: Value) -> Result<Value> {
+        let entries = self.associative_entries(arg, "Struct")?;
+        self.build_struct(entries)
+    }
+
+    /// The `(key, value)` entries of a map-like value.
+    fn associative_entries(&mut self, arg: Value, what: &str) -> Result<Vec<(Value, Value)>> {
+        match arg {
+            Value::Nil => Ok(Vec::new()),
+            Value::Ref(id) => {
+                enum Source {
+                    Entries(Vec<(Value, Value)>),
+                    Record(ObjId, Vec<Value>),
+                }
+                let source = match self.heap.get(id) {
+                    Object::Map(map) | Object::Struct(map) => Source::Entries(map.live_entries()),
+                    Object::Record { descriptor, fields } => {
+                        Source::Record(*descriptor, fields.clone())
+                    }
+                    _ => {
+                        return Err(Error::exception(
+                            "type",
+                            format!("cannot convert a {} to a {what}", self.type_name(arg)),
+                        ))
+                    }
+                };
+                match source {
+                    Source::Entries(entries) => Ok(entries),
+                    Source::Record(descriptor, fields) => {
+                        let names = self.type_fields(descriptor);
+                        let mut entries = Vec::with_capacity(fields.len());
+                        for (name, value) in names.iter().zip(fields) {
+                            let key = self.alloc_keyword(name);
+                            entries.push((key, value));
+                        }
+                        Ok(entries)
+                    }
+                }
+            }
+            _ => Err(Error::exception(
+                "type",
+                format!("cannot convert a {} to a {what}", self.type_name(arg)),
             )),
         }
     }
@@ -244,7 +310,7 @@ impl Vm {
                     ))
                 };
             }
-            Object::Map(_) => {}
+            Object::Map(_) | Object::Struct(_) => {}
             _ => {
                 return Err(Error::exception(
                     "type",
@@ -657,7 +723,7 @@ mod tests {
         assert_eq!(eval_repr("(Float 3)"), "3.0");
         assert_eq!(eval_repr("(String 5)"), "\"5\"");
         assert_eq!(eval_repr("(Char 97)"), "#\\a");
-        assert_eq!(eval_repr("(Vector '(1 2 3))"), "[1 2 3]");
+        assert_eq!(eval_repr("(Vector '(1 2 3))"), "@[1 2 3]");
         assert_eq!(eval_repr("(len (Buffer \"ab\"))"), "2");
     }
 

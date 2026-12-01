@@ -87,10 +87,12 @@
 (assert (= '(1 . 2) (cons 1 2)))
 (assert (= '(1 2 . 3) (cons 1 (cons 2 3))))
 
-; Vectors are mutable and indexable.
-(assert (= [1 2 3] (vector 1 2 3)))
+; Vectors are mutable and indexable; `[...]` is an immutable `Tuple`.
+(assert (= @[1 2 3] (vector 1 2 3) (Vector '(1 2 3))))
+(assert (= [1 2 3] (tuple 1 2 3) (Tuple @[1 2 3])))
 
-; Maps are mutable and preserve insertion order (see §5).
+; Maps are mutable and preserve insertion order (see §5); `{...}` is an
+; immutable `Struct`.
 (assert (= {:a 1 :b 2} {:a 1 :b 2}))
 (assert (= (len {:a 1 :b 2}) 2))
 
@@ -214,66 +216,69 @@
 (assert (= (reverse '(1 2 3)) '(3 2 1)))
 (assert (= (len nil) 0))
 
-; Vectors: `get` indexes (negatives from the end), `put!`/`del!` mutate, and
-; `slice` returns a *shared view* whose writes are visible through the base.
+; Tuples `[...]` are immutable and indexable; vectors `@[...]` are mutable.
+; `get` indexes (negatives from the end), `put!`/`del!` mutate a vector, and
+; `slice` of a vector returns a *shared view* whose writes are visible through
+; the base; `slice` of a tuple returns a new tuple.
 (assert (= (get [10 20 30] 1) 20))
 (assert (= (get [10 20 30] -1) 30))
-(let [v [1 2 3]]
+(let [v @[1 2 3]]
   (put! v 0 99)
-  (assert (= v [99 2 3]))
+  (assert (= v @[99 2 3]))
   (assert (= (del! v 1) 2))
-  (assert (= v [99 3])))
-(let [v [1 2 3]
+  (assert (= v @[99 3])))
+(let [v @[1 2 3]
       s (slice v 0 2)]
   (put! s 0 99)
-  (assert (= v [99 2 3])))
+  (assert (= v @[99 2 3])))
+(assert (= (slice [1 2 3] 0 2) [1 2]))
 
-; Maps preserve insertion order. They stay in a compact, linearly scanned
-; form while they hold at most 32 entries and become hash-indexed on the 33rd
-; distinct key. Promotion is invisible: entry order, `keys`, `vals`, `repr`,
-; and `count`/`len` are the same either way. Keys must be immutable
-; ("hash-stable"): scalars, strings, symbols, keywords, nil, and lists whose
-; contents are themselves hash-stable.
+; Maps `@{...}` preserve insertion order. They stay in a compact, linearly
+; scanned form while they hold at most 32 entries and become hash-indexed on
+; the 33rd distinct key. Promotion is invisible: entry order, `keys`, `vals`,
+; `repr`, and `count`/`len` are the same either way. Keys must be immutable
+; ("hash-stable"): scalars, strings, symbols, keywords, nil, tuples, structs,
+; and lists whose contents are themselves hash-stable.
 (assert (= (keys {:b 2 :a 1}) '(:b :a)))
 (assert (= (vals {:b 2 :a 1}) '(2 1)))
-(let [m {:a 1}]
+(let [m @{:a 1}]
   (put! m :b 2)
-  (assert (= m {:a 1 :b 2}))
+  (assert (= m @{:a 1 :b 2}))
   (assert (= (get m :b) 2))
   (assert (= (contains? m :a) true))
   (assert (= (del! m :a) 1))
-  (assert (= m {:b 2})))
-(assert (= ({:a 1} :a) 1))             ; maps are invokable
+  (assert (= m @{:b 2})))
+(assert (= ({:a 1} :a) 1))             ; structs are invokable
 (assert (= (:a {:a 1}) 1))             ; as are keywords
-(assert (= ([10 20] 1) 20))            ; and vectors
-(assert (raises? 'key (fn [] {[1] :bad})))  ; a vector is not a valid key
+(assert (= ([10 20] 1) 20))            ; and tuples
+(assert (raises? 'hash (fn [] {@[1] :bad})))  ; a mutable vector is not a valid key
 
 ; --- dynamic hash-backed maps ---------------------------------------------
 ;
 ; A map with 32 entries is still compact; the 33rd distinct key promotes it.
 ; Lookups, updates, deletions, and counts behave identically in both forms.
-(let [m {}]
+(let [m @{}]
   (each (fn [i] (put! m i (* i 10))) (range 32))
   (assert (= (len m) 32)))
-(let [m {}]
+(let [m @{}]
   (each (fn [i] (put! m i (* i 10))) (range 33))
   (assert (= (len m) 33))
   (assert (= (get m 0) 0))
   (assert (= (get m 32) 320)))
 
 ; Updating an existing key keeps its original position.
-(let [m {:a 1 :b 2}]
+(let [m @{:a 1 :b 2}]
   (put! m :a 9)
   (assert (= (keys m) '(:a :b)))
-  (assert (= (repr m) "{:a 9 :b 2}")))
+  (assert (= (repr m) "@{:a 9 :b 2}")))
 
 ; Deleting then re-inserting appends the key, in both the compact and the
 ; promoted form (the promoted form leaves a tombstone rather than shifting).
-(let [m {:a 1 :b 2}]
+(let [m @{:a 1 :b 2}]
   (del! m :a)
   (put! m :a 3)
   (assert (= (keys m) '(:b :a))))
-(let [m {}]
+(let [m @{}]
   (each (fn [i] (put! m i i)) (range 35))
   (del! m 0)
   (put! m 0 :first)
@@ -285,14 +290,14 @@
 ; list key are rejected. Supplying an invalid key to a lookup is not an error;
 ; it simply cannot match and is treated as absent.
 (assert (= (get {(list 1 (list 2 3)) :nested} (list 1 (list 2 3))) :nested))
-(assert (raises? 'key (fn [] {(list 1 [2]) :bad})))
+(assert (raises? 'hash (fn [] {(list 1 @[2]) :bad})))
 (assert (= (get {:a 1} [1]) nil))
 (assert (= (contains? {:a 1} [1]) false))
 
 ; Map equality is order-independent and unaffected by the representation.
 (assert (= {:a 1 :b 2} {:b 2 :a 1}))
-(assert (= (let [m {}] (each (fn [i] (put! m i i)) (range 40)) m)
-           (let [m {}] (each (fn [i] (put! m (- 39 i) (- 39 i))) (range 40)) m)))
+(assert (= (let [m @{}] (each (fn [i] (put! m i i)) (range 40)) m)
+           (let [m @{}] (each (fn [i] (put! m (- 39 i) (- 39 i))) (range 40)) m)))
 
 ; Buffers are mutable byte storage, built from integer/string bytes.
 (let [b (buffer 1 2 3)]
@@ -305,10 +310,10 @@
 ; References: `gep` returns a mutable reference into a map entry or vector
 ; slot. `deref` (or `@`) reads it; `set-ref` writes through it, and
 ; `swap!`/`inc!`/`dec!` update it by function application.
-(let [m {:a 1}]
+(let [m @{:a 1}]
   (set-ref (gep m :a) 42)
   (assert (= (:a m) 42)))
-(let [m {:a 1}]
+(let [m @{:a 1}]
   (swap! (gep m :a) + 5)
   (assert (= (:a m) 6))
   (inc! (gep m :a))
@@ -334,11 +339,11 @@
 (assert (= (apply list 1 2 [3 4]) '(1 2 3 4)))
 
 ; `copy` is a shallow mutable copy; `deepcopy` recurses (and rejects cycles).
-(let [origin [1 2]
+(let [origin @[1 2]
       c (copy origin)]
   (put! c 0 99)
-  (assert (= origin [1 2]))
-  (assert (= c [99 2])))
+  (assert (= origin @[1 2]))
+  (assert (= c @[99 2])))
 (assert (= (deepcopy {:a [1 2]}) {:a [1 2]}))
 
 ; ---------------------------------------------------------------------------
@@ -565,7 +570,7 @@
 (extend-type Slice Sliceable
   (slice [self start end]
     (Vector (map (fn [x] x) (slice (:items self) start end)))))
-(assert (= (slice (Slice {:items [1 2 3 4]}) 1 3) [2 3]))
+(assert (= (slice (Slice {:items [1 2 3 4]}) 1 3) @[2 3]))
 
 ; `Iterator` provides `deref` (the current element) and `next` (advance).
 (deftype Once [value])
@@ -622,7 +627,7 @@
 (assert (= (Boolean 0) true))
 (assert (= (Symbol "s") 's))
 (assert (= (Keyword "k") :k))
-(assert (= (Vector '(1 2)) [1 2]))
+(assert (= (Vector '(1 2)) @[1 2]))
 (assert (raises? 'cast (fn [] (Int "not-a-number"))))
 
 ; ---------------------------------------------------------------------------
@@ -702,7 +707,7 @@
 ; runtime `in-ns`/`alias`/`refer` affects the forms that follow.
 
 (require 'langsam.multimethod :refer '[make-hierarchy])
-(assert (= (type (make-hierarchy)) (type {})))
+(assert (= (type (make-hierarchy)) (type @{})))
 
 ; Requiring the same module again returns the cached namespace.
 (assert (= (require 'langsam.schema) (require 'langsam.schema)))
@@ -745,8 +750,10 @@
 (assert (= (number? 1.5) true))
 (assert (= (string? "s") true))
 (assert (= (keyword? :k) true))
-(assert (= (vector? [1]) true))
-(assert (= (map? {}) true))
+(assert (= (vector? @[1]) true))
+(assert (= (tuple? [1]) true))
+(assert (= (map? @{}) true))
+(assert (= (struct? {}) true))
 (assert (= (cons? '(1)) true))
 (assert (= (function? (fn [] 1)) true))
 
@@ -766,7 +773,7 @@
 (assert (= (-> 5 (+ 1) (* 2)) 12))
 (assert (= (->> [1 2 3] (map (fn [x] (* x 2)))) '(2 4 6)))
 (assert (= (as-> 5 v (+ v 1) (* v 2)) 12))
-(assert (= (doto [1 2 3] (put! 0 9)) [9 2 3]))  ; calls then returns the value
+(assert (= (doto @[1 2 3] (put! 0 9)) @[9 2 3]))  ; calls then returns the value
 
 ; The binding conveniences build on `if-let`/`if-match` and `while`.
 (assert (= (when-let [x 5] x) 5))

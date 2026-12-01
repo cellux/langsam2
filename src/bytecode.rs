@@ -86,6 +86,12 @@ pub enum OpCode {
     Append,
     /// `R[A] = vector of the elements of sequence R[B]`
     ToVector,
+    /// `R[A] = tuple(R[A+1 .. A+1+B])`
+    NewTuple,
+    /// `R[A] = struct(R[A+1 .. A+1+2B])` as key/value pairs
+    NewStruct,
+    /// `R[A] = tuple of the elements of sequence R[B]`
+    ToTuple,
 }
 
 impl OpCode {
@@ -132,6 +138,9 @@ impl OpCode {
             37 => OpCode::Cons,
             38 => OpCode::Append,
             39 => OpCode::ToVector,
+            40 => OpCode::NewTuple,
+            41 => OpCode::NewStruct,
+            42 => OpCode::ToTuple,
             _ => return None,
         })
     }
@@ -147,6 +156,8 @@ impl OpCode {
             OpCode::LoadBool => "LOADBOOL",
             OpCode::NewVector => "NEWVECTOR",
             OpCode::NewMap => "NEWMAP",
+            OpCode::NewTuple => "NEWTUPLE",
+            OpCode::NewStruct => "NEWSTRUCT",
             OpCode::Add => "ADD",
             OpCode::Sub => "SUB",
             OpCode::Mul => "MUL",
@@ -179,6 +190,7 @@ impl OpCode {
             OpCode::Cons => "CONS",
             OpCode::Append => "APPEND",
             OpCode::ToVector => "TOVECTOR",
+            OpCode::ToTuple => "TOTUPLE",
         }
     }
 }
@@ -349,10 +361,12 @@ fn write_proto(proto: &FunctionProto, depth: usize, out: &mut String) {
             | OpCode::Closure
             | OpCode::LoadBool
             | OpCode::NewVector
+            | OpCode::NewTuple
             | OpCode::TailCall
             | OpCode::Return
             | OpCode::Len
-            | OpCode::ToVector => format!("{a} {b}"),
+            | OpCode::ToVector
+            | OpCode::ToTuple => format!("{a} {b}"),
             _ => format!("{a} {b} {c}"),
         };
         out.push_str(&format!(
@@ -386,6 +400,8 @@ mod tests {
             OpCode::LoadBool,
             OpCode::NewVector,
             OpCode::NewMap,
+            OpCode::NewTuple,
+            OpCode::NewStruct,
             OpCode::Add,
             OpCode::Sub,
             OpCode::Mul,
@@ -418,6 +434,7 @@ mod tests {
             OpCode::Cons,
             OpCode::Append,
             OpCode::ToVector,
+            OpCode::ToTuple,
         ] {
             let instruction = encode(op, 1, 2, 3);
             assert_eq!(op_of(instruction), op);

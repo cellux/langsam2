@@ -5,4 +5,4 @@
   Describe
   (describe [x] (str "vector of " (len x))))
 
-(list (describe [1 2 3]) (describe 5))
+(list (describe @[1 2 3]) (describe 5))

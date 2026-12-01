@@ -40,6 +40,11 @@ pub enum Object {
         cdr: Value,
     },
     Vector(Vec<Value>),
+    /// An immutable sequence (P18). Structural equality and hashing.
+    Tuple(Vec<Value>),
+    /// An immutable associative collection (P18). Structural,
+    /// order-independent equality and hashing.
+    Struct(Map),
     /// A shared view over a vector's elements (P8). Writes go to the base.
     VectorSlice {
         base: ObjId,
@@ -147,6 +152,8 @@ impl Object {
             Object::Keyword(_) => "Keyword",
             Object::Cons { .. } => "Cons",
             Object::Vector(_) => "Vector",
+            Object::Tuple(_) => "Tuple",
+            Object::Struct(_) => "Struct",
             Object::VectorSlice { .. } => "VectorSlice",
             Object::StringSlice { .. } => "StringSlice",
             Object::Reference { .. } => "Reference",
@@ -175,6 +182,17 @@ impl Object {
             Object::Vector(items) => {
                 for item in items {
                     item.trace(visit);
+                }
+            }
+            Object::Tuple(items) => {
+                for item in items {
+                    item.trace(visit);
+                }
+            }
+            Object::Struct(map) => {
+                for (key, value) in map.iter_live() {
+                    key.trace(visit);
+                    value.trace(visit);
                 }
             }
             Object::VectorSlice { base, .. } | Object::StringSlice { base, .. } => visit(*base),

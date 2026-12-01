@@ -298,6 +298,17 @@ impl<'v> Compiler<'v> {
                 if let Some(items) = self.vm.list_to_vec(form) {
                     return self.compile_list(dst, &items, tail);
                 }
+                match self.vm.obj(id) {
+                    Object::Tuple(items) => {
+                        let items = items.clone();
+                        return self.compile_tuple(dst, &items);
+                    }
+                    Object::Struct(map) => {
+                        let entries = map.live_entries();
+                        return self.compile_struct(dst, &entries);
+                    }
+                    _ => {}
+                }
                 if let Some(items) = self.vm.vector_items(id) {
                     return self.compile_vector(dst, &items);
                 }
@@ -573,6 +584,23 @@ impl<'v> Compiler<'v> {
         Ok(())
     }
 
+    fn compile_tuple(&mut self, dst: u16, items: &[Value]) -> Result<()> {
+        if items.len() > u8::MAX as usize {
+            return Err(syntax("tuple literal too large"));
+        }
+        let mark = self.func().next_register;
+        let base = self.region_base(dst)?;
+        for item in items {
+            self.compile_expr(*item)?;
+        }
+        self.emit(OpCode::NewTuple, base as u8, items.len() as u8, 0);
+        if base != dst {
+            self.emit(OpCode::Move, dst as u8, base as u8, 0);
+        }
+        self.free_to(mark);
+        Ok(())
+    }
+
     fn compile_map(&mut self, dst: u16, entries: &[(Value, Value)]) -> Result<()> {
         if entries.len() > u8::MAX as usize {
             return Err(syntax("map literal too large"));
@@ -584,6 +612,24 @@ impl<'v> Compiler<'v> {
             self.compile_expr(*value)?;
         }
         self.emit(OpCode::NewMap, base as u8, entries.len() as u8, 0);
+        if base != dst {
+            self.emit(OpCode::Move, dst as u8, base as u8, 0);
+        }
+        self.free_to(mark);
+        Ok(())
+    }
+
+    fn compile_struct(&mut self, dst: u16, entries: &[(Value, Value)]) -> Result<()> {
+        if entries.len() > u8::MAX as usize {
+            return Err(syntax("struct literal too large"));
+        }
+        let mark = self.func().next_register;
+        let base = self.region_base(dst)?;
+        for (key, value) in entries {
+            self.compile_expr(*key)?;
+            self.compile_expr(*value)?;
+        }
+        self.emit(OpCode::NewStruct, base as u8, entries.len() as u8, 0);
         if base != dst {
             self.emit(OpCode::Move, dst as u8, base as u8, 0);
         }
@@ -1959,6 +2005,11 @@ impl<'v> Compiler<'v> {
         }
         match template {
             Value::Ref(id) => {
+                match self.vm.obj(id) {
+                    Object::Tuple(_) => return self.compile_qq_tuple(dst, id, depth),
+                    Object::Struct(_) => return self.compile_qq_struct(dst, id, depth),
+                    _ => {}
+                }
                 if self.vm.vector_items(id).is_some() {
                     return self.compile_qq_vector(dst, id, depth);
                 }
@@ -2031,6 +2082,16 @@ impl<'v> Compiler<'v> {
         Ok(())
     }
 
+    fn compile_qq_tuple(&mut self, dst: u16, id: ObjId, depth: usize) -> Result<()> {
+        let items = self.vm.vector_items(id).expect("tuple item");
+        let mark = self.func().next_register;
+        let list = self.reserve()?;
+        self.build_qq_sequence(list, &items, Value::NIL, depth)?;
+        self.emit(OpCode::ToTuple, dst as u8, list as u8, 0);
+        self.free_to(mark);
+        Ok(())
+    }
+
     fn compile_qq_map(&mut self, dst: u16, id: ObjId, depth: usize) -> Result<()> {
         let entries = self.vm.map_entries(id).expect("map entries");
         if entries.len() > u8::MAX as usize {
@@ -2043,6 +2104,25 @@ impl<'v> Compiler<'v> {
             self.compile_qq_expr(*value, depth)?;
         }
         self.emit(OpCode::NewMap, base as u8, entries.len() as u8, 0);
+        if base != dst {
+            self.emit(OpCode::Move, dst as u8, base as u8, 0);
+        }
+        self.free_to(mark);
+        Ok(())
+    }
+
+    fn compile_qq_struct(&mut self, dst: u16, id: ObjId, depth: usize) -> Result<()> {
+        let entries = self.vm.map_entries(id).expect("struct entries");
+        if entries.len() > u8::MAX as usize {
+            return Err(syntax("struct literal too large"));
+        }
+        let mark = self.func().next_register;
+        let base = self.region_base(dst)?;
+        for (key, value) in &entries {
+            self.compile_qq_expr(*key, depth)?;
+            self.compile_qq_expr(*value, depth)?;
+        }
+        self.emit(OpCode::NewStruct, base as u8, entries.len() as u8, 0);
         if base != dst {
             self.emit(OpCode::Move, dst as u8, base as u8, 0);
         }

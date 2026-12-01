@@ -19,7 +19,7 @@
 (defn -schema-kind
   "The leading keyword of a `[:kind ...]` schema, or nil."
   [schema]
-  (if (and (vector? schema) (> (len schema) 0))
+  (if (and (or (tuple? schema) (vector? schema)) (> (len schema) 0))
       (get schema 0)
       nil))
 
@@ -59,14 +59,14 @@
           (-fail where (str "one of " (slice schema 1)) value))
 
       (= kind :vector)
-      (do (if (not (vector? value)) (-fail where "Vector" value))
+      (do (if (not (or (tuple? value) (vector? value))) (-fail where "Tuple" value))
           (each (fn [i]
                   (-validate (get schema 1) (get value i) (-child where (str "[" i "]"))))
                 (range (len value)))
           value)
 
       (= kind :map)
-      (do (if (not (map? value)) (-fail where "Map" value))
+      (do (if (not (or (map? value) (struct? value))) (-fail where "Struct" value))
           (each (fn [field]
                   (let [k (get field 0)
                         s (get field 1)]
@@ -114,25 +114,27 @@
           (-fail where (str "one of " (slice schema 1)) value))
 
       (= kind :vector)
-      (do (if (not (vector? value)) (-fail where "Vector" value))
-          (each (fn [i]
-                  (put! value i
-                        (-coerce (get schema 1) (get value i)
-                                 (-child where (str "[" i "]")))))
-                (range (len value)))
-          value)
+      (do (if (not (or (tuple? value) (vector? value))) (-fail where "Tuple" value))
+          (let [result (Vector value)]
+            (each (fn [i]
+                    (put! result i
+                          (-coerce (get schema 1) (get result i)
+                                   (-child where (str "[" i "]")))))
+                  (range (len result)))
+            (if (tuple? value) (Tuple result) result)))
 
       (= kind :map)
-      (do (if (not (map? value)) (-fail where "Map" value))
-          (each (fn [field]
-                  (let [k (get field 0)
-                        s (get field 1)]
-                    (if (contains? value k)
-                        (put! value k
-                              (-coerce s (get value k) (-field where k)))
-                        nil)))
-                (slice schema 1))
-          value)
+      (do (if (not (or (map? value) (struct? value))) (-fail where "Struct" value))
+          (let [result (Map value)]
+            (each (fn [field]
+                    (let [k (get field 0)
+                          s (get field 1)]
+                      (if (contains? result k)
+                          (put! result k
+                                (-coerce s (get result k) (-field where k)))
+                          nil)))
+                  (slice schema 1))
+            (if (struct? value) (Struct result) result)))
 
       :else
       (raise 'schema "invalid schema: %s" schema))))

@@ -31,6 +31,7 @@ impl Vm {
     pub(crate) fn install_builtin_protocols(&mut self) {
         const PROTOCOLS: &[(&str, &[&str])] = &[
             ("Equatable", &["equal"]),
+            ("Hashable", &["hash"]),
             ("Comparable", &["cmp"]),
             ("Arithmetic", &["add", "sub", "mul", "div", "mod", "neg"]),
             ("Indexable", &["get", "put", "del", "contains"]),

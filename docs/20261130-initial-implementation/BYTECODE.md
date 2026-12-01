@@ -106,8 +106,8 @@ per spec.
 | 3 | `LOADI` | A sbx16 | `R[A] = (i64) sbx16` |
 | 4 | `LOADNIL` | A | `R[A] = nil` |
 | 5 | `LOADBOOL` | A B | `R[A] = (B != 0)` |
-| 6 | `NEWVECTOR` | A B | `R[A] = vector(R[A+1 .. A+1+B])` |
-| 7 | `NEWMAP` | A B | `R[A] = map of B key/value pairs from `R[A+1 .. A+1+2B]` (P8: rejects non-hashable keys, later duplicates win) |
+| 6 | `NEWVECTOR` | A B | `R[A] = mutable vector(R[A+1 .. A+1+B])` |
+| 7 | `NEWMAP` | A B | `R[A] = mutable map of B key/value pairs from `R[A+1 .. A+1+2B]` (hashes each key, later duplicates win) |
 | 8 | `ADD` | A B C | `R[A] = R[B] + R[C]` |
 | 9 | `SUB` | A B C | `R[A] = R[B] - R[C]` |
 | 10 | `MUL` | A B C | `R[A] = R[B] * R[C]` |
@@ -140,6 +140,9 @@ per spec.
 | 37 | `CONS` | A B C | `R[A] = cons(R[B], R[C])`. |
 | 38 | `APPEND` | A B C | `R[A]` = list of the elements of sequence `R[B]` followed by list `R[C]`. |
 | 39 | `TOVECTOR` | A B | `R[A]` = vector of the elements of sequence `R[B]`. |
+| 40 | `NEWTUPLE` | A B | `R[A] = tuple(R[A+1 .. A+1+B])` |
+| 41 | `NEWSTRUCT` | A B | `R[A] = struct` of `B` key/value pairs from `R[A+1 .. A+1+2B]` (hashes each key; later duplicates win) |
+| 42 | `TOTUPLE` | A B | `R[A]` = tuple of the elements of sequence `R[B]`. |
 
 ### Truthiness
 
@@ -198,10 +201,12 @@ P12. The pattern language is documented in `CORE.md`.
 
 ### Quasiquote (P7)
 
-`CONS`/`APPEND`/`TOVECTOR` build quasiquoted structures. A quasiquoted list is
-assembled right-to-left with `CONS`; `,@` uses `APPEND` to splice a sequence in
-front of the accumulator. Quasiquoted vectors are built as a list and converted
-with `TOVECTOR`.
+`CONS`/`APPEND`/`TOVECTOR`/`TOTUPLE`/`NEWMAP`/`NEWSTRUCT` build quasiquoted
+structures. A quasiquoted list is assembled right-to-left with `CONS`; `,@`
+uses `APPEND` to splice a sequence in front of the accumulator. Quasiquoted
+vectors and tuples are built as a list and converted with
+`TOVECTOR`/`TOTUPLE`; quasiquoted maps and structs are assembled through
+`NEWMAP`/`NEWSTRUCT`.
 
 ### Calling convention and variadic functions (P7)
 

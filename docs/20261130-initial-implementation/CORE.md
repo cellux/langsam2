@@ -11,10 +11,12 @@ description of what Langsam is today.
 ## Runtime values
 
 `nil`, `Boolean`, `Int` (i64, wrapping), `UInt` (u64, wrapping), `Float` (f64),
-`Char`, `String`, `Buffer`, symbols, keywords, cons lists, vectors, maps,
-functions, Vars, and namespaces. P8 adds `VectorSlice`/`StringSlice` (shared
-views), `Reference` (a mutable slot), and `Iterator`. P9/P10 add `Type`
-descriptors, `Protocol`/`Method`, and `Record` instances. Exceptions are P12.
+`Char`, `String`, `Buffer`, symbols, keywords, cons lists, tuples, structs,
+vectors, maps, functions, Vars, and namespaces. P8 adds `VectorSlice`/
+`StringSlice` (shared views), `Reference` (a mutable slot), and `Iterator`.
+P9/P10 add `Type` descriptors, `Protocol`/`Method`, and `Record` instances.
+Exceptions are P12. P18 splits immutable `Tuple`/`Struct` from mutable
+`Vector`/`Map`; mutability is part of type identity and equality.
 
 Only `nil` and `false` are falsey; every other value (including `0`, `0.0`,
 `""`, `[]`, `{}`) is truthy.
@@ -30,7 +32,10 @@ Only `nil` and `false` are falsey; every other value (including `0`, `0.0`,
 - keywords `:name`, `:ns/name`, `::name`, `::alias/name`
 - symbols are taken verbatim; `namespace/name` is a qualified symbol
 - quote sugar `'x` `` `x `` `,x` `,@x`, deref sugar `@x`
-- lists `(...)` (including dotted `(a . b)`), vectors `[...]`, maps `{k v ...}`
+- lists `(...)` (including dotted `(a . b)`)
+- tuples `[...]` (immutable) and vectors `@[...]` (mutable)
+- structs `{k v ...}` (immutable) and maps `@{k v ...}` (mutable); `@` before
+  any other expression still reads as deref sugar
 
 ## Special forms (P5)
 
@@ -303,11 +308,16 @@ bindings.
 | `(eq a b)` | Identity/equivalence equality (immediates by value, heap values by handle, NaN-equal floats). |
 | `(cmp a b)` | `-1`/`0`/`1` via the `Comparable` protocol, string order, or numeric order. |
 | `(read-string s)` | Read exactly one form from a string, rejecting trailing input. |
+
+`(list x...)`, `(tuple x...)`, and `(vector x...)` build a list, an immutable
+tuple, and a mutable vector from their arguments.
 | `(symbol x)` / `(keyword x)` | Intern a symbol/keyword from a symbol, keyword, or string. |
 
-Map keys must be immutable (hash-stable): symbols, keywords, strings, numbers,
-chars, booleans, `nil`, and lists are allowed; vectors, maps, buffers, slices,
-and references are rejected with a `key` error.
+Map/struct keys are admissible exactly when hashing succeeds (see “Hashing”
+below): scalars, strings, symbols, keywords, `nil`, tuples, structs, and lists
+are allowed; mutable vectors, maps, buffers, and references are rejected with a
+`hash` error. `get`/`contains?`/`del!` treat an inadmissible lookup key as
+absent rather than raising; insertion propagates the `hash` error.
 
 `slice` shares storage: writes through a `VectorSlice` are visible through the
 base vector and vice versa, and slicing a slice keeps the same base.
@@ -332,28 +342,43 @@ references. To rebind a plain binding use `set!`.
 | `(deref it)` / `@it` | The current element. |
 | `(next it)` | Advance; returns the iterator, or `nil` at the end. |
 
-Iterable: `nil`, lists, vectors, vector slices, maps (yielding `[key value]`
-vectors), buffers (byte `Int`s), and strings (codepoints as `Char`s). Calling
+Iterable: `nil`, lists, tuples, vectors, vector slices, structs and maps
+(yielding `[key value]` pairs), buffers (byte `Int`s), and strings (codepoints as
+`Char`s). Calling
 `deref`/`next` on a consumed iterator raises (`deref`/`next`). `deref` also
 accepts a `Reference` (its value) or a `Cons` cell (its cdr).
 
 ### Invokable values
 
-Maps, vectors, vector slices, and keywords are callable:
+Maps, structs, vectors, tuples, vector slices, and keywords are callable:
 `({:a 1} :a)`, `([10 20] 1)`, and `(:a {:a 1})` all read through `get`.
 
 ### Structural equality
 
-`=` is structural for strings, buffers, lists, vectors, and maps
-(order-independent), and identity for other heap values. Comparing two distinct
-cyclic structures raises `cycle`; comparing a value with itself is always true.
+`=` is structural for strings, buffers, lists, tuples, structs, vectors, and
+maps (order-independent), and identity for other heap values. A `Tuple` is not
+`=` to a `Vector` with the same contents, and a `Struct` is not `=` to a `Map`
+with the same entries. Comparing two distinct cyclic structures raises `cycle`;
+comparing a value with itself is always true.
+
+### Hashing (P18)
+
+`Hashable` is a protocol with one method, `(hash value)`, returning a `UInt`.
+Built-in types use fixed VM fast paths and cannot be overridden; user types
+dispatch through `extend-type`. Scalars, strings, symbols, keywords, lists,
+tuples, structs, and opaque identity values are hashable; mutable vectors,
+maps, buffers, slices, references, and records without an implementation raise
+`hash`. `Tuple` hashes its elements in order; `Struct` hashes entries without
+regard to insertion order. A `Hashable` implementation that returns a non-`UInt`
+raises `hash`, as does a cycle (including re-entry through a user
+implementation). Hash values are opaque and only meaningful within one VM.
 
 ## Protocols and types (P9)
 
 Types are first-class descriptors (printed `#<Type Vector>`), one per built-in
-kind, bound in `langsam.core` (`Nil`, `Boolean`, `Int`, ..., `Vector`, `Map`,
-...). `(type x)` returns the descriptor and `(isa? x T)` tests it (walking a
-single parent chain in P10).
+kind, bound in `langsam.core` (`Nil`, `Boolean`, `Int`, ..., `Vector`, `Tuple`,
+`Map`, `Struct`, ...). `(type x)` returns the descriptor and `(isa? x T)` tests
+it (walking a single parent chain in P10).
 
 `defprotocol` defines a protocol and a Var per method; invoking a method
 dispatches on the receiver's type. A method body is its **default**
@@ -423,8 +448,10 @@ Invoking a descriptor takes exactly one argument and delegates to `Type/new`:
   instance;
 - built-in scalars convert explicitly — `(Int 3.9)` → `3`, `(Float 3)` → `3.0`,
   `(String x)`, `(Char 97)` → `#\a`, `(Boolean x)`;
-- `(Vector seq)` builds a vector from a list/vector, `(Buffer x)` from a
-  string/vector of bytes, `(Symbol x)`/`(Keyword x)` from a name;
+- `(Vector seq)`/`(Tuple seq)` build a mutable/immutable sequence from a
+  list/vector, `(Map assoc)`/`(Struct assoc)` build a mutable map/immutable
+  struct from a map-like value, `(Buffer x)` from a string/vector of bytes,
+  `(Symbol x)`/`(Keyword x)` from a name;
 - unsupported conversions raise `cast` or `type`.
 
 ## Namespaces and Vars (P5)
@@ -461,7 +488,6 @@ Invoking a descriptor takes exactly one argument and delegates to `Type/new`:
 ## Deferred
 
 - multimethods/hierarchies/schemas done in P14 (library modules);
-- a hash index for maps (P8 maps are insertion-ordered with linear lookup);
 - lazy sequences and higher-level sequence functions beyond the core library;
 - `_` as a wildcard (currently an ordinary symbol);
 - filesystem module loading and precompiled bytecode modules.

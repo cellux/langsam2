@@ -21,7 +21,7 @@
 (defn make-hierarchy
   "An empty dispatch hierarchy."
   []
-  {})
+  @{})
 
 (defn derive
   "Record that `child` derives from `parent` in hierarchy `h`; returns `h`."

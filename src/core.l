@@ -10,7 +10,7 @@
 
 (declare
   nil? some? boolean? integer? uint? float? string? char? symbol? keyword?
-  cons? vector? map? buffer? function? number? identity min max
+  cons? vector? tuple? map? struct? buffer? function? number? identity min max
   -> ->> as-> doto count map filter reduce each some every concat sort
   keys vals range -range -insert for -for -as-> -doto -case member?)
 
@@ -28,7 +28,9 @@
 (defn keyword? [x] (type-isa? x Keyword))
 (defn cons? [x] (type-isa? x Cons))
 (defn vector? [x] (type-isa? x Vector))
+(defn tuple? [x] (type-isa? x Tuple))
 (defn map? [x] (type-isa? x Map))
+(defn struct? [x] (type-isa? x Struct))
 (defn buffer? [x] (type-isa? x Buffer))
 
 ; --- short-circuit operators ------------------------------------------

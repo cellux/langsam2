@@ -9,4 +9,4 @@
   Greet
   (greet [x] "vec"))
 
-(str (greet 1) " " (greet [1 2]))
+(str (greet 1) " " (greet @[1 2]))

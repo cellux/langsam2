@@ -104,6 +104,10 @@ pub struct Vm {
     module_cache: HashMap<Box<str>, ObjId>,
     /// The in-progress `require` stack, for cycle detection (D10).
     loading: Vec<Box<str>>,
+    /// Identities currently being hashed, for cycle detection (P18).
+    hash_seen: Vec<ObjId>,
+    /// Nesting depth of the active hash operation (P18).
+    hash_depth: usize,
 }
 
 impl Default for Vm {
@@ -142,6 +146,8 @@ impl Vm {
             embedded: HashMap::new(),
             module_cache: HashMap::new(),
             loading: Vec::new(),
+            hash_seen: Vec::new(),
+            hash_depth: 0,
         };
         vm.core_namespace = vm.ensure_namespace("langsam.core");
         vm.current_namespace = vm.ensure_namespace("user");
@@ -197,6 +203,39 @@ impl Vm {
     pub fn alloc_vector(&mut self, items: Vec<Value>) -> Value {
         let id = self.alloc_object(Object::Vector(items));
         Value::object(id)
+    }
+
+    /// Allocate an immutable tuple from `items`.
+    pub fn alloc_tuple(&mut self, items: Vec<Value>) -> Value {
+        let id = self.alloc_object(Object::Tuple(items));
+        Value::object(id)
+    }
+
+    /// Allocate an immutable struct from already-validated entries.
+    pub fn alloc_struct(&mut self, entries: Vec<(Value, Value)>) -> Value {
+        let map = self.map_from_raw(entries);
+        let id = self.alloc_object(Object::Struct(map));
+        Value::object(id)
+    }
+
+    /// Build a mutable map through validating insertion.
+    pub(crate) fn build_map(&mut self, entries: Vec<(Value, Value)>) -> Result<Value> {
+        let mut map = Map::empty();
+        for (key, value) in entries {
+            self.map_insert(&mut map, key, value)?;
+        }
+        let id = self.alloc_object(Object::Map(map));
+        Ok(Value::object(id))
+    }
+
+    /// Build an immutable struct through validating insertion.
+    pub(crate) fn build_struct(&mut self, entries: Vec<(Value, Value)>) -> Result<Value> {
+        let mut map = Map::empty();
+        for (key, value) in entries {
+            self.map_insert(&mut map, key, value)?;
+        }
+        let id = self.alloc_object(Object::Struct(map));
+        Ok(Value::object(id))
     }
 
     /// Allocate a map from raw entries.
@@ -488,7 +527,9 @@ impl Vm {
                 self.heap.get(id),
                 Object::Keyword(_)
                     | Object::Map(_)
+                    | Object::Struct(_)
                     | Object::Vector(_)
+                    | Object::Tuple(_)
                     | Object::VectorSlice { .. }
                     | Object::Method { .. }
                     | Object::Type { .. }
@@ -560,6 +601,7 @@ impl Vm {
         self.define_native("repr", native_repr);
         self.define_native("str", native_str);
         self.define_native("name", native_name);
+        self.define_native("hash", native_hash);
         self.define_native("format", native_format);
         self.define_native_macro("swap!", native_swap);
         self.define_native_macro("inc!", native_inc);
@@ -587,6 +629,7 @@ impl Vm {
         self.define_native("list", native_list);
         self.define_native("reverse", native_reverse);
         self.define_native("vector", native_vector);
+        self.define_native("tuple", native_tuple);
         self.define_native("buffer", native_buffer);
         // P9 protocols and types.
         self.define_native_macro("defprotocol", crate::protocols::native_defprotocol);
@@ -708,6 +751,7 @@ impl Vm {
             Value::Nil => Some(Vec::new()),
             Value::Ref(id) => match self.heap.get(id) {
                 Object::Vector(items) => Some(items.clone()),
+                Object::Tuple(items) => Some(items.clone()),
                 Object::Cons { .. } => self.list_to_vec(value),
                 _ => None,
             },
@@ -747,68 +791,52 @@ impl Vm {
         Value::object(id)
     }
 
-    /// Validate a key for insertion, recursively rejecting mutable or cyclic
-    /// structures nested inside list keys.
-    fn validate_key(&self, value: Value) -> Result<()> {
-        self.validate_key_inner(value, &mut Vec::new())
-    }
-
-    fn validate_key_inner(&self, value: Value, seen: &mut Vec<ObjId>) -> Result<()> {
-        let Value::Ref(id) = value else {
-            return Ok(());
-        };
-        match self.heap.get(id) {
-            Object::Vector(_)
-            | Object::VectorSlice { .. }
-            | Object::Map(_)
-            | Object::Buffer(_)
-            | Object::Record { .. }
-            | Object::Reference { .. } => Err(self.key_error(value)),
-            Object::Cons { car, cdr } => {
-                if seen.contains(&id) {
-                    return Err(Error::exception("cycle", "cyclic structure in map key"));
-                }
-                seen.push(id);
-                self.validate_key_inner(*car, seen)?;
-                self.validate_key_inner(*cdr, seen)?;
-                seen.pop();
-                Ok(())
-            }
-            _ => Ok(()),
+    /// Hash a lookup key, treating a missing or failing `Hashable`
+    /// implementation as "not present" (returns `None`).
+    fn key_hash_for_lookup(&mut self, key: Value) -> Result<Option<u64>> {
+        match self.hash_value(key) {
+            Ok(hash) => Ok(Some(hash)),
+            Err(err) if err.kind() == "hash" => Ok(None),
+            Err(err) => Err(err),
         }
     }
 
-    /// Whether `value` is a stable key whose hash agrees with equality.
+    /// Public `(hash value)`: dispatch the `Hashable` protocol or a fixed
+    /// built-in fast path, returning a `UInt`.
     ///
-    /// Lookups, presence checks, and deletion treat unstable keys as absent
-    /// rather than raising, matching the previous linear-scan behaviour.
-    fn key_is_stable(&self, value: Value) -> bool {
-        self.validate_key(value).is_ok()
+    /// The operation carries a per-call identity context so that cycles -
+    /// including re-entry through a user implementation or a callback into
+    /// `hash` - raise a `hash` error instead of looping.
+    pub(crate) fn hash_value(&mut self, value: Value) -> Result<u64> {
+        let top = self.hash_depth == 0;
+        if top {
+            self.hash_seen.clear();
+        }
+        self.hash_depth += 1;
+        let result = self.hash_value_inner(value);
+        self.hash_depth -= 1;
+        if top {
+            self.hash_seen.clear();
+        }
+        result
     }
 
-    fn key_error(&self, value: Value) -> Error {
+    fn hash_error(&self, value: Value) -> Error {
         Error::exception(
-            "key",
-            format!("mutable {} cannot be a map key", self.type_name(value)),
+            "hash",
+            format!("no Hashable implementation for {}", self.type_name(value)),
         )
     }
 
-    /// A deterministic, VM-aware hash of a map key.
-    ///
-    /// The hash is consistent with `=` for every accepted key type: floats
-    /// canonicalize NaNs and signed zeroes, strings hash by content, and lists
-    /// hash recursively. Other heap objects use their stable identity. Cycles
-    /// are broken by hashing the revisited handle instead of looping.
-    fn hash_key(&self, value: Value) -> u64 {
-        self.hash_key_inner(value, &mut Vec::new())
-    }
-
-    fn hash_key_inner(&self, value: Value, seen: &mut Vec<ObjId>) -> u64 {
+    fn hash_value_inner(&mut self, value: Value) -> Result<u64> {
+        if !self.is_builtin_type(value) {
+            return self.hash_user_type(value);
+        }
         match value {
-            Value::Nil => hash_tag(0),
-            Value::Bool(b) => hash_mix(hash_tag(1), b as u64),
-            Value::Int(i) => hash_mix(hash_tag(2), i as u64),
-            Value::UInt(u) => hash_mix(hash_tag(3), u),
+            Value::Nil => Ok(hash_tag(0)),
+            Value::Bool(b) => Ok(hash_mix(hash_tag(1), b as u64)),
+            Value::Int(i) => Ok(hash_mix(hash_tag(2), i as u64)),
+            Value::UInt(u) => Ok(hash_mix(hash_tag(3), u)),
             Value::Float(f) => {
                 let bits = if f.is_nan() {
                     f64::NAN.to_bits()
@@ -817,96 +845,199 @@ impl Vm {
                 } else {
                     f.to_bits()
                 };
-                hash_mix(hash_tag(4), bits)
+                Ok(hash_mix(hash_tag(4), bits))
             }
-            Value::Char(c) => hash_mix(hash_tag(5), c as u32 as u64),
+            Value::Char(c) => Ok(hash_mix(hash_tag(5), c as u32 as u64)),
             Value::Ref(id) => match self.heap.get(id) {
-                Object::String(text) => hash_bytes(hash_tag(6), text.as_bytes()),
+                Object::String(text) => Ok(hash_bytes(hash_tag(6), text.as_bytes())),
                 Object::Cons { car, cdr } => {
-                    if seen.contains(&id) {
-                        return hash_mix(hash_tag(8), id.index() as u64);
-                    }
-                    seen.push(id);
-                    let inner = hash_mix(
-                        self.hash_key_inner(*car, seen),
-                        self.hash_key_inner(*cdr, seen),
-                    );
-                    seen.pop();
-                    hash_mix(hash_tag(7), inner)
+                    let (car, cdr) = (*car, *cdr);
+                    self.hash_composite(id, |this| {
+                        Ok(hash_mix(
+                            hash_tag(7),
+                            hash_mix(this.hash_value(car)?, this.hash_value(cdr)?),
+                        ))
+                    })
                 }
-                _ => hash_mix(hash_tag(9), id.index() as u64),
+                Object::Tuple(items) => {
+                    let items = items.clone();
+                    self.hash_composite(id, |this| {
+                        let mut hash = hash_mix(hash_tag(10), items.len() as u64);
+                        for item in items {
+                            hash = hash_mix(hash, this.hash_value(item)?);
+                        }
+                        Ok(hash)
+                    })
+                }
+                Object::Struct(map) => {
+                    let entries = map.live_entries();
+                    let count = entries.len();
+                    self.hash_composite(id, |this| {
+                        let mut accumulator = 0u64;
+                        for (key, item) in entries {
+                            let pair = hash_mix(this.hash_value(key)?, this.hash_value(item)?);
+                            accumulator = accumulator.wrapping_add(pair);
+                        }
+                        Ok(hash_mix(hash_mix(hash_tag(11), count as u64), accumulator))
+                    })
+                }
+                // Opaque identity-equality built-ins keep identity hashes.
+                Object::Symbol(_)
+                | Object::Keyword(_)
+                | Object::Function { .. }
+                | Object::Native { .. }
+                | Object::Type { .. }
+                | Object::Protocol { .. }
+                | Object::Method { .. }
+                | Object::Namespace(_)
+                | Object::Var(_)
+                | Object::Exception { .. }
+                | Object::StringSlice { .. }
+                | Object::Iterator { .. }
+                | Object::Foreign { .. } => Ok(hash_mix(hash_tag(9), id.index() as u64)),
+                _ => Err(self.hash_error(value)),
             },
         }
     }
 
-    /// Build a map from raw entries without validating keys.
-    fn map_from_raw(&self, entries: Vec<(Value, Value)>) -> Map {
+    /// Run `body` with `id` pushed onto the active-hash context, raising a
+    /// `hash` error if `id` is already being hashed.
+    fn hash_composite<F>(&mut self, id: ObjId, body: F) -> Result<u64>
+    where
+        F: FnOnce(&mut Self) -> Result<u64>,
+    {
+        if self.hash_seen.contains(&id) {
+            return Err(Error::exception("hash", "cyclic structure in hash"));
+        }
+        self.hash_seen.push(id);
+        let result = body(self);
+        self.hash_seen.pop();
+        result
+    }
+
+    /// Dispatch a user-defined `Hashable`/`hash` implementation.
+    fn hash_user_type(&mut self, value: Value) -> Result<u64> {
+        let Value::Ref(id) = value else {
+            return Err(self.hash_error(value));
+        };
+        let Some(implementation) = self.extension_for("Hashable", "hash", value) else {
+            return Err(self.hash_error(value));
+        };
+        if self.hash_seen.contains(&id) {
+            return Err(Error::exception("hash", "cyclic structure in hash"));
+        }
+        self.hash_seen.push(id);
+        let result = self.call_value(implementation, &[value]);
+        self.hash_seen.pop();
+        match result? {
+            Value::UInt(u) => Ok(u),
+            other => Err(Error::exception(
+                "hash",
+                format!(
+                    "Hashable/hash must return a UInt, got {}",
+                    self.type_name(other)
+                ),
+            )),
+        }
+    }
+
+    /// Build a map from raw entries, indexing a promoted map with the
+    /// protocol-aware hash.
+    ///
+    /// Keys that cannot be hashed fall back to identity so raw storage (the
+    /// reader's syntax maps, copies of already-valid maps) never panics.
+    /// Validated runtime maps always hash successfully.
+    fn map_from_raw(&mut self, entries: Vec<(Value, Value)>) -> Map {
         if entries.len() <= INLINE_LIMIT {
             return Map::Small(entries);
         }
-        Map::Promoted(PromotedMap::from_entries(entries, |key| self.hash_key(key)))
+        Map::Promoted(PromotedMap::from_entries(entries, |key| {
+            self.hash_value(key).unwrap_or_else(|_| identity_hash(key))
+        }))
     }
 
     /// Find the entry matching `key` in a promoted map, consulting only the
-    /// candidates sharing its hash.
+    /// candidates sharing its hash and resolving collisions with the
+    /// protocol-aware equality path (stored key as the left operand).
     fn find_in_promoted(
-        &self,
+        &mut self,
         promoted: &PromotedMap,
         hash: u64,
         key: Value,
     ) -> Result<Option<usize>> {
-        if let Some(candidates) = promoted.index.get(&hash) {
-            for &index in candidates {
-                if let Some((candidate, _)) = &promoted.entries[index] {
-                    if self.equal(*candidate, key)? {
-                        return Ok(Some(index));
-                    }
-                }
+        let candidates: Vec<(usize, Value)> = match promoted.index.get(&hash) {
+            Some(indices) => indices
+                .iter()
+                .filter_map(|&index| {
+                    promoted
+                        .entries
+                        .get(index)
+                        .and_then(|slot| slot.as_ref())
+                        .map(|(candidate, _)| (index, *candidate))
+                })
+                .collect(),
+            None => return Ok(None),
+        };
+        for (index, candidate) in candidates {
+            if self.equal_value(candidate, key)? {
+                return Ok(Some(index));
             }
         }
         Ok(None)
     }
 
-    /// Find the entry matching `key`, scanning a compact map or hashing a
-    /// promoted one. Callers must have screened `key` for stability.
-    fn map_lookup_in(&self, map: &Map, key: Value) -> Result<Option<usize>> {
-        match map {
-            Map::Small(entries) => {
-                for (index, (candidate, _)) in entries.iter().enumerate() {
-                    if self.equal(*candidate, key)? {
-                        return Ok(Some(index));
-                    }
+    /// Look up `id` in a map or struct, treating a key that cannot be hashed as
+    /// absent.
+    fn map_lookup(&mut self, id: ObjId, key: Value) -> Result<Option<usize>> {
+        let hash = match self.key_hash_for_lookup(key)? {
+            Some(hash) => hash,
+            None => return Ok(None),
+        };
+        let candidates: Vec<(usize, Value)> = match self.heap.get(id) {
+            Object::Map(Map::Small(entries)) | Object::Struct(Map::Small(entries)) => entries
+                .iter()
+                .enumerate()
+                .map(|(index, (candidate, _))| (index, *candidate))
+                .collect(),
+            Object::Map(Map::Promoted(promoted)) | Object::Struct(Map::Promoted(promoted)) => {
+                match promoted.index.get(&hash) {
+                    Some(indices) => indices
+                        .iter()
+                        .filter_map(|&index| {
+                            promoted
+                                .entries
+                                .get(index)
+                                .and_then(|slot| slot.as_ref())
+                                .map(|(candidate, _)| (index, *candidate))
+                        })
+                        .collect(),
+                    None => Vec::new(),
                 }
-                Ok(None)
             }
-            Map::Promoted(promoted) => {
-                let hash = self.hash_key(key);
-                self.find_in_promoted(promoted, hash, key)
-            }
-        }
-    }
-
-    /// Look up `id` in a map, treating an unstable key as absent.
-    fn map_lookup(&self, id: ObjId, key: Value) -> Result<Option<usize>> {
-        let map = match self.heap.get(id) {
-            Object::Map(map) => map,
             _ => return Ok(None),
         };
-        if !self.key_is_stable(key) {
-            return Ok(None);
+        for (index, candidate) in candidates {
+            if self.equal_value(candidate, key)? {
+                return Ok(Some(index));
+            }
         }
-        self.map_lookup_in(map, key)
+        Ok(None)
     }
 
     /// Insert or update `key` in `map`, promoting once a new key overflows the
-    /// inline limit. Mutable or cyclic keys are rejected.
-    fn map_insert(&self, map: &mut Map, key: Value, value: Value) -> Result<()> {
-        self.validate_key(key)?;
+    /// inline limit. Every key is hashed; hash errors propagate.
+    fn map_insert(&mut self, map: &mut Map, key: Value, value: Value) -> Result<()> {
+        let hash = self.hash_value(key)?;
         match map {
             Map::Small(entries) => {
+                let candidates: Vec<(usize, Value)> = entries
+                    .iter()
+                    .enumerate()
+                    .map(|(index, (candidate, _))| (index, *candidate))
+                    .collect();
                 let mut existing = None;
-                for (index, (candidate, _)) in entries.iter().enumerate() {
-                    if self.equal(*candidate, key)? {
+                for (index, candidate) in candidates {
+                    if self.equal_value(candidate, key)? {
                         existing = Some(index);
                         break;
                     }
@@ -923,7 +1054,6 @@ impl Vm {
                 Ok(())
             }
             Map::Promoted(promoted) => {
-                let hash = self.hash_key(key);
                 if let Some(index) = self.find_in_promoted(promoted, hash, key)? {
                     if let Some(slot) = promoted.entries[index].as_mut() {
                         slot.1 = value;
@@ -936,15 +1066,15 @@ impl Vm {
         }
     }
 
-    fn map_get_value(&self, id: ObjId, key: Value) -> Result<Option<Value>> {
+    fn map_get_value(&mut self, id: ObjId, key: Value) -> Result<Option<Value>> {
         let index = self.map_lookup(id, key)?;
         match (index, self.heap.get(id)) {
-            (Some(index), Object::Map(map)) => Ok(map.value_at(index)),
+            (Some(index), Object::Map(map) | Object::Struct(map)) => Ok(map.value_at(index)),
             _ => Ok(None),
         }
     }
 
-    fn map_contains_key(&self, id: ObjId, key: Value) -> Result<bool> {
+    fn map_contains_key(&mut self, id: ObjId, key: Value) -> Result<bool> {
         Ok(self.map_lookup(id, key)?.is_some())
     }
 
@@ -962,7 +1092,7 @@ impl Vm {
     }
 
     fn map_del(&mut self, id: ObjId, key: Value) -> Result<Value> {
-        if !self.key_is_stable(key) {
+        if self.key_hash_for_lookup(key)?.is_none() {
             return Ok(Value::NIL);
         }
         let mut map = match self.heap.get_mut(id) {
@@ -977,13 +1107,18 @@ impl Vm {
     }
 
     /// Remove `key` from `map`, compacting a small map and tombstoning a
-    /// promoted one. Callers must have screened `key` for stability.
-    fn map_delete(&self, map: &mut Map, key: Value) -> Result<Value> {
+    /// promoted one.
+    fn map_delete(&mut self, map: &mut Map, key: Value) -> Result<Value> {
         match map {
             Map::Small(entries) => {
+                let candidates: Vec<(usize, Value)> = entries
+                    .iter()
+                    .enumerate()
+                    .map(|(index, (candidate, _))| (index, *candidate))
+                    .collect();
                 let mut existing = None;
-                for (index, (candidate, _)) in entries.iter().enumerate() {
-                    if self.equal(*candidate, key)? {
+                for (index, candidate) in candidates {
+                    if self.equal_value(candidate, key)? {
                         existing = Some(index);
                         break;
                     }
@@ -993,7 +1128,7 @@ impl Vm {
                     .unwrap_or(Value::NIL))
             }
             Map::Promoted(promoted) => {
-                let hash = self.hash_key(key);
+                let hash = self.hash_value(key)?;
                 if let Some(index) = self.find_in_promoted(promoted, hash, key)? {
                     let value = promoted.entries[index]
                         .take()
@@ -1015,6 +1150,10 @@ impl Vm {
     }
 
     /// Normalize a possibly-negative index against `len`.
+    fn immutable_error(what: &'static str) -> Error {
+        Error::exception(what, "cannot mutate an immutable collection")
+    }
+
     fn normalize_index(len: usize, index: i64, what: &str) -> Result<usize> {
         let normalized = if index < 0 { index + len as i64 } else { index };
         if normalized < 0 || normalized as usize >= len {
@@ -1045,7 +1184,9 @@ impl Vm {
             Value::Nil => Ok(0),
             Value::Ref(id) => match self.heap.get(id) {
                 Object::Vector(items) => Ok(items.len()),
+                Object::Tuple(items) => Ok(items.len()),
                 Object::Map(map) => Ok(map.len()),
+                Object::Struct(map) => Ok(map.len()),
                 Object::Buffer(bytes) => Ok(bytes.len()),
                 Object::String(text) => Ok(text.chars().count()),
                 Object::VectorSlice { start, end, .. } => Ok(end - start),
@@ -1067,101 +1208,157 @@ impl Vm {
     }
 
     /// `(get collection key)`.
-    pub(crate) fn collection_get(&self, collection: Value, key: Value) -> Result<Value> {
-        match collection {
-            Value::Nil => Ok(Value::NIL),
-            Value::Ref(id) => match self.heap.get(id) {
-                Object::Vector(items) => {
-                    let index = self.as_index(key, "Vector")?;
-                    let index = Self::normalize_index(items.len(), index, "Vector")?;
-                    Ok(items[index])
-                }
-                Object::VectorSlice { base, start, end } => {
-                    let index = self.as_index(key, "VectorSlice")?;
-                    let index = Self::normalize_index(end - start, index, "VectorSlice")?;
-                    match self.heap.get(*base) {
-                        Object::Vector(items) => Ok(items[start + index]),
-                        _ => Ok(Value::NIL),
-                    }
-                }
-                Object::Map(_) => Ok(self.map_get_value(id, key)?.unwrap_or(Value::NIL)),
-                Object::String(text) => {
-                    let index = self.as_index(key, "String")?;
-                    let count = text.chars().count();
-                    let index = Self::normalize_index(count, index, "String")?;
-                    Ok(text
-                        .chars()
-                        .nth(index)
-                        .map(Value::char)
-                        .unwrap_or(Value::NIL))
-                }
-                Object::StringSlice { base, start, end } => {
-                    let index = self.as_index(key, "StringSlice")?;
-                    let index = Self::normalize_index(end - start, index, "StringSlice")?;
-                    match self.heap.get(*base) {
-                        Object::String(text) => Ok(text
-                            .chars()
-                            .nth(start + index)
-                            .map(Value::char)
-                            .unwrap_or(Value::NIL)),
-                        _ => Ok(Value::NIL),
-                    }
-                }
-                Object::Buffer(bytes) => {
-                    let index = self.as_index(key, "Buffer")?;
-                    let index = Self::normalize_index(bytes.len(), index, "Buffer")?;
-                    Ok(Value::int(bytes[index] as i64))
-                }
-                Object::Record { descriptor, fields } => {
-                    Ok(match self.record_field_index(*descriptor, key) {
-                        Some(index) => fields[index],
-                        None => Value::NIL,
-                    })
-                }
-                other => Err(Error::exception(
-                    "get",
-                    format!("cannot index a {}", other.kind()),
-                )),
-            },
-            other => Err(Error::exception(
+    pub(crate) fn collection_get(&mut self, collection: Value, key: Value) -> Result<Value> {
+        let Value::Ref(id) = collection else {
+            if collection == Value::Nil {
+                return Ok(Value::NIL);
+            }
+            return Err(Error::exception(
                 "get",
-                format!("cannot index a {}", self.type_name(other)),
-            )),
+                format!("cannot index a {}", self.type_name(collection)),
+            ));
+        };
+        match self.heap.get(id).kind() {
+            "Vector" | "Tuple" => {
+                let (items, what) = match self.heap.get(id) {
+                    Object::Vector(items) => (items.clone(), "Vector"),
+                    Object::Tuple(items) => (items.clone(), "Tuple"),
+                    _ => unreachable!(),
+                };
+                let index = self.as_index(key, what)?;
+                let index = Self::normalize_index(items.len(), index, what)?;
+                Ok(items[index])
+            }
+            "VectorSlice" => {
+                let (base, start, end) = match self.heap.get(id) {
+                    Object::VectorSlice { base, start, end } => (*base, *start, *end),
+                    _ => unreachable!(),
+                };
+                let index = self.as_index(key, "VectorSlice")?;
+                let index = Self::normalize_index(end - start, index, "VectorSlice")?;
+                match self.heap.get(base) {
+                    Object::Vector(items) => Ok(items[start + index]),
+                    _ => Ok(Value::NIL),
+                }
+            }
+            "Map" | "Struct" => Ok(self.map_get_value(id, key)?.unwrap_or(Value::NIL)),
+            "String" => {
+                let text = match self.heap.get(id) {
+                    Object::String(text) => text.clone(),
+                    _ => unreachable!(),
+                };
+                let index = self.as_index(key, "String")?;
+                let count = text.chars().count();
+                let index = Self::normalize_index(count, index, "String")?;
+                Ok(text
+                    .chars()
+                    .nth(index)
+                    .map(Value::char)
+                    .unwrap_or(Value::NIL))
+            }
+            "StringSlice" => {
+                let (base, start, end) = match self.heap.get(id) {
+                    Object::StringSlice { base, start, end } => (*base, *start, *end),
+                    _ => unreachable!(),
+                };
+                let index = self.as_index(key, "StringSlice")?;
+                let index = Self::normalize_index(end - start, index, "StringSlice")?;
+                match self.heap.get(base) {
+                    Object::String(text) => Ok(text
+                        .chars()
+                        .nth(start + index)
+                        .map(Value::char)
+                        .unwrap_or(Value::NIL)),
+                    _ => Ok(Value::NIL),
+                }
+            }
+            "Buffer" => {
+                let bytes = match self.heap.get(id) {
+                    Object::Buffer(bytes) => bytes.clone(),
+                    _ => unreachable!(),
+                };
+                let index = self.as_index(key, "Buffer")?;
+                let index = Self::normalize_index(bytes.len(), index, "Buffer")?;
+                Ok(Value::int(bytes[index] as i64))
+            }
+            "Record" => {
+                let (descriptor, fields) = match self.heap.get(id) {
+                    Object::Record { descriptor, fields } => (*descriptor, fields.clone()),
+                    _ => unreachable!(),
+                };
+                Ok(match self.record_field_index(descriptor, key) {
+                    Some(index) => fields[index],
+                    None => Value::NIL,
+                })
+            }
+            other => Err(Error::exception("get", format!("cannot index a {other}"))),
         }
     }
 
     /// `(contains? collection key)`.
-    fn collection_contains(&self, collection: Value, key: Value) -> Result<bool> {
-        match collection {
-            Value::Ref(id) => match self.heap.get(id) {
-                Object::Vector(items) => Ok(match key {
+    fn collection_contains(&mut self, collection: Value, key: Value) -> Result<bool> {
+        let Value::Ref(id) = collection else {
+            return Ok(false);
+        };
+        match self.heap.get(id).kind() {
+            "Vector" | "Tuple" => {
+                let len = match self.heap.get(id) {
+                    Object::Vector(items) | Object::Tuple(items) => items.len(),
+                    _ => unreachable!(),
+                };
+                Ok(match key {
                     Value::Int(i) => {
-                        let normalized = if i < 0 { i + items.len() as i64 } else { i };
-                        normalized >= 0 && (normalized as usize) < items.len()
+                        let normalized = if i < 0 { i + len as i64 } else { i };
+                        normalized >= 0 && (normalized as usize) < len
                     }
                     _ => false,
-                }),
-                Object::Map(_) => self.map_contains_key(id, key),
-                Object::Buffer(bytes) => {
-                    Ok(matches!(key, Value::Int(i) if i >= 0 && (i as usize) < bytes.len()))
-                }
-                Object::String(text) => {
-                    let count = text.chars().count();
-                    Ok(
-                        matches!(key, Value::Int(i) if { let n = if i < 0 { i + count as i64 } else { i }; n >= 0 && (n as usize) < count }),
-                    )
-                }
-                Object::VectorSlice { start, end, .. } => Ok(
-                    matches!(key, Value::Int(i) if { let n = if i < 0 { i + (end - start) as i64 } else { i }; n >= 0 && (n as usize) < end - start }),
-                ),
-                Object::StringSlice { start, end, .. } => Ok(
-                    matches!(key, Value::Int(i) if { let n = if i < 0 { i + (end - start) as i64 } else { i }; n >= 0 && (n as usize) < end - start }),
-                ),
-                Object::Record { descriptor, .. } => {
-                    Ok(self.record_field_index(*descriptor, key).is_some())
-                }
-                _ => Ok(false),
-            },
+                })
+            }
+            "Map" | "Struct" => self.map_contains_key(id, key),
+            "Buffer" => {
+                let len = match self.heap.get(id) {
+                    Object::Buffer(bytes) => bytes.len(),
+                    _ => unreachable!(),
+                };
+                Ok(matches!(key, Value::Int(i) if i >= 0 && (i as usize) < len))
+            }
+            "String" => {
+                let count = match self.heap.get(id) {
+                    Object::String(text) => text.chars().count(),
+                    _ => unreachable!(),
+                };
+                Ok(matches!(key, Value::Int(i) if {
+                    let n = if i < 0 { i + count as i64 } else { i };
+                    n >= 0 && (n as usize) < count
+                }))
+            }
+            "VectorSlice" => {
+                let (start, end) = match self.heap.get(id) {
+                    Object::VectorSlice { start, end, .. } => (*start, *end),
+                    _ => unreachable!(),
+                };
+                Ok(matches!(key, Value::Int(i) if {
+                    let n = if i < 0 { i + (end - start) as i64 } else { i };
+                    n >= 0 && (n as usize) < end - start
+                }))
+            }
+            "StringSlice" => {
+                let (start, end) = match self.heap.get(id) {
+                    Object::StringSlice { start, end, .. } => (*start, *end),
+                    _ => unreachable!(),
+                };
+                Ok(matches!(key, Value::Int(i) if {
+                    let n = if i < 0 { i + (end - start) as i64 } else { i };
+                    n >= 0 && (n as usize) < end - start
+                }))
+            }
+            "Record" => {
+                let descriptor = match self.heap.get(id) {
+                    Object::Record { descriptor, .. } => *descriptor,
+                    _ => unreachable!(),
+                };
+                Ok(self.record_field_index(descriptor, key).is_some())
+            }
             _ => Ok(false),
         }
     }
@@ -1194,6 +1391,7 @@ impl Vm {
                 Ok(value)
             }
             Object::Map(_) => self.map_put(id, key, value),
+            Object::Tuple(_) | Object::Struct(_) => Err(Self::immutable_error("put")),
             Object::Buffer(bytes) => {
                 let index = self.as_index(key, "Buffer")?;
                 let index = Self::normalize_index(bytes.len(), index, "Buffer")?;
@@ -1243,6 +1441,7 @@ impl Vm {
         };
         match self.heap.get(id) {
             Object::Map(_) => self.map_del(id, key),
+            Object::Tuple(_) | Object::Struct(_) => Err(Self::immutable_error("del")),
             Object::Vector(items) => {
                 let index = self.as_index(key, "Vector")?;
                 let index = Self::normalize_index(items.len(), index, "Vector")?;
@@ -1270,24 +1469,29 @@ impl Vm {
                 ),
             ));
         };
-        match self.heap.get(id) {
-            Object::Map(_) => {
+        match self.heap.get(id).kind() {
+            "Map" => {
                 if self.map_lookup(id, key)?.is_some() {
                     Ok(self.alloc_reference(id, key))
                 } else {
                     Ok(Value::NIL)
                 }
             }
-            Object::Vector(items) => {
+            "Vector" => {
+                let len = match self.heap.get(id) {
+                    Object::Vector(items) => items.len(),
+                    _ => unreachable!(),
+                };
                 let index = self.as_index(key, "Vector")?;
-                match Self::normalize_index(items.len(), index, "Vector") {
+                match Self::normalize_index(len, index, "Vector") {
                     Ok(_) => Ok(self.alloc_reference(id, Value::int(index))),
                     Err(_) => Ok(Value::NIL),
                 }
             }
+            "Tuple" | "Struct" => Err(Self::immutable_error("gep")),
             other => Err(Error::exception(
                 "gep",
-                format!("gep expects a Map or Vector, got {}", other.kind()),
+                format!("gep expects a Map or Vector, got {other}"),
             )),
         }
     }
@@ -1335,6 +1539,10 @@ impl Vm {
             Object::Vector(items) => {
                 let (s, e) = Self::normalize_range(items.len(), start, end, "slice")?;
                 Ok(self.alloc_vector_slice(id, s, e))
+            }
+            Object::Tuple(items) => {
+                let (s, e) = Self::normalize_range(items.len(), start, end, "slice")?;
+                Ok(self.alloc_tuple(items[s..e].to_vec()))
             }
             Object::VectorSlice {
                 base,
@@ -1409,9 +1617,17 @@ impl Vm {
                 let items = items.clone();
                 self.alloc_vector(items)
             }
+            Object::Tuple(items) => {
+                let items = items.clone();
+                self.alloc_tuple(items)
+            }
             Object::Map(map) => {
                 let entries = map.live_entries();
                 self.alloc_map(entries)
+            }
+            Object::Struct(map) => {
+                let entries = map.live_entries();
+                self.alloc_struct(entries)
             }
             Object::Buffer(bytes) => {
                 let bytes = bytes.clone();
@@ -1487,6 +1703,16 @@ impl Vm {
                 seen.pop();
                 Ok(self.alloc_vector(copied))
             }
+            Object::Tuple(items) => {
+                seen.push(id);
+                let items = items.clone();
+                let mut copied = Vec::with_capacity(items.len());
+                for item in items {
+                    copied.push(self.deep_copy_inner(item, seen)?);
+                }
+                seen.pop();
+                Ok(self.alloc_tuple(copied))
+            }
             Object::Map(map) => {
                 seen.push(id);
                 let entries = map.live_entries();
@@ -1498,6 +1724,18 @@ impl Vm {
                 }
                 seen.pop();
                 Ok(self.alloc_map(copied))
+            }
+            Object::Struct(map) => {
+                seen.push(id);
+                let entries = map.live_entries();
+                let mut copied = Vec::with_capacity(entries.len());
+                for (key, item) in entries {
+                    let key = self.deep_copy_inner(key, seen)?;
+                    let item = self.deep_copy_inner(item, seen)?;
+                    copied.push((key, item));
+                }
+                seen.pop();
+                Ok(self.alloc_struct(copied))
             }
             Object::Buffer(bytes) => {
                 let bytes = bytes.clone();
@@ -1513,6 +1751,7 @@ impl Vm {
             Value::Nil => Vec::new(),
             Value::Ref(id) => match self.heap.get(id) {
                 Object::Vector(items) => items.clone(),
+                Object::Tuple(items) => items.clone(),
                 Object::VectorSlice { base, start, end } => match self.heap.get(*base) {
                     Object::Vector(items) => items[*start..*end].to_vec(),
                     _ => Vec::new(),
@@ -1525,6 +1764,14 @@ impl Vm {
                     let mut items = Vec::with_capacity(entries.len());
                     for (key, value) in entries {
                         items.push(self.alloc_vector(vec![key, value]));
+                    }
+                    items
+                }
+                Object::Struct(map) => {
+                    let entries = map.live_entries();
+                    let mut items = Vec::with_capacity(entries.len());
+                    for (key, value) in entries {
+                        items.push(self.alloc_tuple(vec![key, value]));
                     }
                     items
                 }
@@ -1561,37 +1808,54 @@ impl Vm {
     }
 
     /// `(deref x)`: iterator element, reference value, or a cons cell's cdr.
-    fn deref_value(&self, value: Value) -> Result<Value> {
+    fn deref_value(&mut self, value: Value) -> Result<Value> {
         let Value::Ref(id) = value else {
             return Err(Error::exception(
                 "deref",
                 format!("cannot deref a {}", self.type_name(value)),
             ));
         };
-        match self.heap.get(id) {
-            Object::Iterator {
-                items,
-                index,
-                consumed,
-            } => {
-                if *consumed || *index >= items.len() {
+        match self.heap.get(id).kind() {
+            "Iterator" => {
+                let (items, index, consumed) = match self.heap.get(id) {
+                    Object::Iterator {
+                        items,
+                        index,
+                        consumed,
+                    } => (items.clone(), *index, *consumed),
+                    _ => unreachable!(),
+                };
+                if consumed || index >= items.len() {
                     Err(Error::exception(
                         "deref",
                         "attempt to deref a consumed iterator",
                     ))
                 } else {
-                    Ok(items[*index])
+                    Ok(items[index])
                 }
             }
-            Object::Reference { collection, key } => {
-                self.collection_get(Value::object(*collection), *key)
+            "Reference" => {
+                let (collection, key) = match self.heap.get(id) {
+                    Object::Reference { collection, key } => (*collection, *key),
+                    _ => unreachable!(),
+                };
+                self.collection_get(Value::object(collection), key)
             }
-            Object::Cons { cdr, .. } => Ok(*cdr),
-            Object::Exception { payload } => Ok(*payload),
-            other => Err(Error::exception(
-                "deref",
-                format!("cannot deref a {}", other.kind()),
-            )),
+            "Cons" => {
+                let cdr = match self.heap.get(id) {
+                    Object::Cons { cdr, .. } => *cdr,
+                    _ => unreachable!(),
+                };
+                Ok(cdr)
+            }
+            "Exception" => {
+                let payload = match self.heap.get(id) {
+                    Object::Exception { payload } => *payload,
+                    _ => unreachable!(),
+                };
+                Ok(payload)
+            }
+            other => Err(Error::exception("deref", format!("cannot deref a {other}"))),
         }
     }
 
@@ -1649,7 +1913,13 @@ impl Vm {
                     };
                     return self.collection_get(callee, *key);
                 }
-                Object::Vector(_) | Object::VectorSlice { .. } => {
+                Object::Struct(_) => {
+                    let Some(key) = args.first() else {
+                        return Err(Error::exception("invoke", "struct call expects a key"));
+                    };
+                    return self.collection_get(callee, *key);
+                }
+                Object::Vector(_) | Object::Tuple(_) | Object::VectorSlice { .. } => {
                     let Some(key) = args.first() else {
                         return Err(Error::exception("invoke", "vector call expects an index"));
                     };
@@ -1780,30 +2050,33 @@ impl Vm {
         }
     }
 
-    /// A copy of a vector's elements.
+    /// A copy of a vector's or tuple's elements.
     pub(crate) fn vector_items(&self, id: ObjId) -> Option<Vec<Value>> {
         match self.heap.get(id) {
-            Object::Vector(items) => Some(items.clone()),
+            Object::Vector(items) | Object::Tuple(items) => Some(items.clone()),
             _ => None,
         }
     }
 
-    /// A copy of a map's live entries.
+    /// A copy of a map's or struct's live entries.
     pub(crate) fn map_entries(&self, id: ObjId) -> Option<Vec<(Value, Value)>> {
         match self.heap.get(id) {
-            Object::Map(map) => Some(map.live_entries()),
+            Object::Map(map) | Object::Struct(map) => Some(map.live_entries()),
             _ => None,
         }
     }
 
     /// Structural equality (`=`): immediates by value, strings/buffers by
     /// content, lists/vectors/maps structurally. Cycles raise (D2).
-    pub(crate) fn equal(&self, a: Value, b: Value) -> Result<bool> {
+    pub(crate) fn equal(&mut self, a: Value, b: Value) -> Result<bool> {
         let mut seen = Vec::new();
         self.equal_inner(a, b, &mut seen)
     }
 
-    fn equal_inner(&self, a: Value, b: Value, seen: &mut Vec<(ObjId, ObjId)>) -> Result<bool> {
+    /// Structural equality with protocol-aware recursion. Heap borrows are
+    /// released before any user `Equatable` dispatch by copying the values
+    /// being compared.
+    fn equal_inner(&mut self, a: Value, b: Value, seen: &mut Vec<(ObjId, ObjId)>) -> Result<bool> {
         if a == b {
             return Ok(true);
         }
@@ -1816,24 +2089,46 @@ impl Vm {
                 "cyclic structure in = comparison",
             ));
         }
-        match (self.heap.get(x), self.heap.get(y)) {
-            (Object::String(sx), Object::String(sy)) => Ok(sx == sy),
-            (Object::Buffer(bx), Object::Buffer(by)) => Ok(bx == by),
-            (Object::Cons { car: ax, cdr: ad }, Object::Cons { car: bx, cdr: bd }) => {
+        match (self.heap.get(x).kind(), self.heap.get(y).kind()) {
+            ("String", "String") => {
+                let (sx, sy) = match (self.heap.get(x), self.heap.get(y)) {
+                    (Object::String(sx), Object::String(sy)) => (sx.clone(), sy.clone()),
+                    _ => unreachable!(),
+                };
+                Ok(sx == sy)
+            }
+            ("Buffer", "Buffer") => {
+                let (bx, by) = match (self.heap.get(x), self.heap.get(y)) {
+                    (Object::Buffer(bx), Object::Buffer(by)) => (bx.clone(), by.clone()),
+                    _ => unreachable!(),
+                };
+                Ok(bx == by)
+            }
+            ("Cons", "Cons") => {
+                let (ax, ad) = match self.heap.get(x) {
+                    Object::Cons { car, cdr } => (*car, *cdr),
+                    _ => unreachable!(),
+                };
+                let (bx, bd) = match self.heap.get(y) {
+                    Object::Cons { car, cdr } => (*car, *cdr),
+                    _ => unreachable!(),
+                };
                 seen.push((x, y));
                 let result =
-                    self.equal_inner(*ax, *bx, seen)? && self.equal_inner(*ad, *bd, seen)?;
+                    self.equal_element(ax, bx, seen)? && self.equal_element(ad, bd, seen)?;
                 seen.pop();
                 Ok(result)
             }
-            (Object::Vector(vx), Object::Vector(vy)) => {
+            ("Vector", "Vector") | ("Tuple", "Tuple") => {
+                let vx = self.sequence_items(Value::object(x)).unwrap_or_default();
+                let vy = self.sequence_items(Value::object(y)).unwrap_or_default();
                 if vx.len() != vy.len() {
                     return Ok(false);
                 }
                 seen.push((x, y));
                 let mut result = true;
                 for (ix, iy) in vx.iter().zip(vy.iter()) {
-                    if !self.equal_inner(*ix, *iy, seen)? {
+                    if !self.equal_element(*ix, *iy, seen)? {
                         result = false;
                         break;
                     }
@@ -1841,17 +2136,31 @@ impl Vm {
                 seen.pop();
                 Ok(result)
             }
-            (Object::Map(mx), Object::Map(my)) => {
+            ("Map", "Map") | ("Struct", "Struct") => {
+                let mx = match self.heap.get(x) {
+                    Object::Map(map) | Object::Struct(map) => map.live_entries(),
+                    _ => unreachable!(),
+                };
+                let my = match self.heap.get(y) {
+                    Object::Map(map) | Object::Struct(map) => map.live_entries(),
+                    _ => unreachable!(),
+                };
                 if mx.len() != my.len() {
                     return Ok(false);
                 }
                 seen.push((x, y));
                 let mut result = true;
-                for (kx, vx) in mx.iter_live() {
-                    match self.map_lookup_in(my, *kx)? {
-                        Some(index) => {
-                            let vy = my.value_at(index).unwrap_or(Value::NIL);
-                            if !self.equal_inner(*vx, vy, seen)? {
+                for (kx, vx) in mx {
+                    let mut found = None;
+                    for (ky, vy) in &my {
+                        if self.equal_element(*ky, kx, seen)? {
+                            found = Some(*vy);
+                            break;
+                        }
+                    }
+                    match found {
+                        Some(vy) => {
+                            if !self.equal_element(vx, vy, seen)? {
                                 result = false;
                                 break;
                             }
@@ -1865,23 +2174,22 @@ impl Vm {
                 seen.pop();
                 Ok(result)
             }
-            (
-                Object::Record {
-                    descriptor: dx,
-                    fields: fx,
-                },
-                Object::Record {
-                    descriptor: dy,
-                    fields: fy,
-                },
-            ) => {
+            ("Record", "Record") => {
+                let (dx, fx) = match self.heap.get(x) {
+                    Object::Record { descriptor, fields } => (*descriptor, fields.clone()),
+                    _ => unreachable!(),
+                };
+                let (dy, fy) = match self.heap.get(y) {
+                    Object::Record { descriptor, fields } => (*descriptor, fields.clone()),
+                    _ => unreachable!(),
+                };
                 if dx != dy || fx.len() != fy.len() {
                     return Ok(false);
                 }
                 seen.push((x, y));
                 let mut result = true;
                 for (left, right) in fx.iter().zip(fy.iter()) {
-                    if !self.equal_inner(*left, *right, seen)? {
+                    if !self.equal_element(*left, *right, seen)? {
                         result = false;
                         break;
                     }
@@ -1923,6 +2231,7 @@ impl Vm {
             Value::Nil => Some(0),
             Value::Ref(id) => match self.heap.get(id) {
                 Object::Vector(items) => Some(items.len()),
+                Object::Tuple(items) => Some(items.len()),
                 Object::Cons { .. } => {
                     let mut count = 0;
                     let mut current = value;
@@ -1951,6 +2260,7 @@ impl Vm {
         match value {
             Value::Ref(id) => match self.heap.get(id) {
                 Object::Vector(items) => items.get(index).copied(),
+                Object::Tuple(items) => items.get(index).copied(),
                 Object::Cons { .. } => {
                     let mut current = value;
                     for _ in 0..index {
@@ -1981,6 +2291,17 @@ impl Vm {
         match value {
             Value::Ref(id) => match self.heap.get(id) {
                 Object::Vector(items) => {
+                    let tail: Vec<Value> = items.iter().skip(index).copied().collect();
+                    let mut result = Value::NIL;
+                    for item in tail.into_iter().rev() {
+                        result = Value::object(self.heap.alloc(Object::Cons {
+                            car: item,
+                            cdr: result,
+                        }));
+                    }
+                    result
+                }
+                Object::Tuple(items) => {
                     let tail: Vec<Value> = items.iter().skip(index).copied().collect();
                     let mut result = Value::NIL;
                     for item in tail.into_iter().rev() {
@@ -2121,6 +2442,17 @@ impl Vm {
                 Object::Keyword(k) => format!(":{k}"),
                 Object::Cons { .. } => self.repr_list(id, depth),
                 Object::Vector(items) => {
+                    let mut out = String::from("@[");
+                    for (i, item) in items.iter().enumerate() {
+                        if i > 0 {
+                            out.push(' ');
+                        }
+                        out.push_str(&self.repr_inner(*item, depth + 1));
+                    }
+                    out.push(']');
+                    out
+                }
+                Object::Tuple(items) => {
                     let mut out = String::from("[");
                     for (i, item) in items.iter().enumerate() {
                         if i > 0 {
@@ -2132,6 +2464,19 @@ impl Vm {
                     out
                 }
                 Object::Map(map) => {
+                    let mut out = String::from("@{");
+                    for (i, (key, val)) in map.iter_live().enumerate() {
+                        if i > 0 {
+                            out.push(' ');
+                        }
+                        out.push_str(&self.repr_inner(*key, depth + 1));
+                        out.push(' ');
+                        out.push_str(&self.repr_inner(*val, depth + 1));
+                    }
+                    out.push('}');
+                    out
+                }
+                Object::Struct(map) => {
                     let mut out = String::from("{");
                     for (i, (key, val)) in map.iter_live().enumerate() {
                         if i > 0 {
@@ -2145,7 +2490,7 @@ impl Vm {
                     out
                 }
                 Object::VectorSlice { base, start, end } => {
-                    let mut out = String::from("[");
+                    let mut out = String::from("@[");
                     if let Object::Vector(items) = self.heap.get(*base) {
                         for (i, item) in items[*start..*end].iter().enumerate() {
                             if i > 0 {
@@ -2506,6 +2851,11 @@ impl Vm {
                     let id = self.heap.alloc(Object::Vector(items));
                     self.stack[base + a] = Value::object(id);
                 }
+                OpCode::NewTuple => {
+                    let items: Vec<Value> = (0..b).map(|i| self.stack[base + a + 1 + i]).collect();
+                    let id = self.heap.alloc(Object::Tuple(items));
+                    self.stack[base + a] = Value::object(id);
+                }
                 OpCode::NewMap => {
                     let mut map = Map::empty();
                     for i in 0..b {
@@ -2514,6 +2864,16 @@ impl Vm {
                         self.map_insert(&mut map, key, value)?;
                     }
                     let id = self.heap.alloc(Object::Map(map));
+                    self.stack[base + a] = Value::object(id);
+                }
+                OpCode::NewStruct => {
+                    let mut map = Map::empty();
+                    for i in 0..b {
+                        let key = self.stack[base + a + 1 + 2 * i];
+                        let value = self.stack[base + a + 2 + 2 * i];
+                        self.map_insert(&mut map, key, value)?;
+                    }
+                    let id = self.heap.alloc(Object::Struct(map));
                     self.stack[base + a] = Value::object(id);
                 }
                 OpCode::Add | OpCode::Sub | OpCode::Mul | OpCode::Div | OpCode::Mod => {
@@ -2781,6 +3141,17 @@ impl Vm {
                     let id = self.heap.alloc(Object::Vector(items));
                     self.stack[base + a] = Value::object(id);
                 }
+                OpCode::ToTuple => {
+                    let value = self.stack[base + b];
+                    let items = self.sequence_items(value).ok_or_else(|| {
+                        Error::exception(
+                            "type",
+                            format!("cannot convert a {} to a tuple", self.type_name(value)),
+                        )
+                    })?;
+                    let id = self.heap.alloc(Object::Tuple(items));
+                    self.stack[base + a] = Value::object(id);
+                }
             }
         }
     }
@@ -2974,6 +3345,21 @@ impl Vm {
         }
         self.equal(a, b)
     }
+
+    /// Compare two nested values on the `=` path: try the left operand's
+    /// `Equatable` implementation, then fall back to structural equality while
+    /// preserving the caller's cycle-detection set.
+    fn equal_element(
+        &mut self,
+        a: Value,
+        b: Value,
+        seen: &mut Vec<(ObjId, ObjId)>,
+    ) -> Result<bool> {
+        if let Some(value) = self.try_extension("Equatable", "equal", a, &[b])? {
+            return Ok(truthy(value));
+        }
+        self.equal_inner(a, b, seen)
+    }
 }
 
 /// Maximum number of steps `macroexpand` performs before giving up.
@@ -3007,6 +3393,15 @@ fn hash_mix(hash: u64, value: u64) -> u64 {
 /// Fold a byte string into a running hash.
 fn hash_bytes(hash: u64, bytes: &[u8]) -> u64 {
     fnv_mix(hash, bytes)
+}
+
+/// A fallback identity hash for raw storage of keys that cannot be hashed.
+/// Validated runtime maps never take this path.
+fn identity_hash(value: Value) -> u64 {
+    match value {
+        Value::Ref(id) => hash_mix(hash_tag(9), id.index() as u64),
+        _ => hash_tag(12),
+    }
 }
 
 /// Build a proper list from `items`.
@@ -3259,7 +3654,9 @@ fn native_associative_p(vm: &mut Vm, args: &[Value]) -> Result<Value> {
         Value::Ref(id) => matches!(
             vm.heap.get(id),
             Object::Map(_)
+                | Object::Struct(_)
                 | Object::Vector(_)
+                | Object::Tuple(_)
                 | Object::VectorSlice { .. }
                 | Object::String(_)
                 | Object::StringSlice { .. }
@@ -3277,7 +3674,7 @@ fn native_key_present(vm: &mut Vm, args: &[Value]) -> Result<Value> {
         return Err(arity_error(2, args.len()));
     }
     if let Value::Ref(id) = args[0] {
-        if matches!(vm.heap.get(id), Object::Map(_)) {
+        if matches!(vm.heap.get(id), Object::Map(_) | Object::Struct(_)) {
             return Ok(Value::bool(vm.map_contains_key(id, args[1])?));
         }
     }
@@ -3362,7 +3759,9 @@ fn native_apply(vm: &mut Vm, args: &[Value]) -> Result<Value> {
         match arg {
             Value::Nil => {}
             Value::Ref(id) => match vm.heap.get(*id) {
-                Object::Vector(items) => call_args.extend(items.iter().copied()),
+                Object::Vector(items) | Object::Tuple(items) => {
+                    call_args.extend(items.iter().copied())
+                }
                 Object::Cons { .. } => {
                     let items = vm
                         .list_to_vec(*arg)
@@ -3419,6 +3818,13 @@ fn native_next(vm: &mut Vm, args: &[Value]) -> Result<Value> {
         return Ok(value);
     }
     vm.next_iterator(args[0])
+}
+
+fn native_hash(vm: &mut Vm, args: &[Value]) -> Result<Value> {
+    if args.len() != 1 {
+        return Err(arity_error(1, args.len()));
+    }
+    Ok(Value::uint(vm.hash_value(args[0])?))
 }
 
 fn native_repr(vm: &mut Vm, args: &[Value]) -> Result<Value> {
@@ -4071,6 +4477,10 @@ fn native_reverse(vm: &mut Vm, args: &[Value]) -> Result<Value> {
 
 fn native_vector(vm: &mut Vm, args: &[Value]) -> Result<Value> {
     Ok(vm.alloc_vector(args.to_vec()))
+}
+
+fn native_tuple(vm: &mut Vm, args: &[Value]) -> Result<Value> {
+    Ok(vm.alloc_tuple(args.to_vec()))
 }
 
 fn native_buffer(vm: &mut Vm, args: &[Value]) -> Result<Value> {
@@ -4901,8 +5311,8 @@ mod tests {
         assert_eq!(eval_ok("(get [10 20 30] 1)"), Value::int(20));
         assert_eq!(eval_ok("(get [10 20 30] -1)"), Value::int(30));
         assert_eq!(
-            eval_repr("(let [v [1 2 3]] (do (put! v 0 9) v))"),
-            "[9 2 3]"
+            eval_repr("(let [v @[1 2 3]] (do (put! v 0 9) v))"),
+            "@[9 2 3]"
         );
         assert_eq!(eval("(get [1 2] 5)").unwrap_err().kind(), "get");
     }
@@ -4914,23 +5324,23 @@ mod tests {
         assert_eq!(eval_ok("(contains? {:a nil} :a)"), Value::bool(true));
         assert_eq!(eval_ok("(contains? {:a nil} :b)"), Value::bool(false));
         assert_eq!(
-            eval_repr("(let [m {:a 1}] (do (put! m :b 2) m))"),
-            "{:a 1 :b 2}"
+            eval_repr("(let [m @{:a 1}] (do (put! m :b 2) m))"),
+            "@{:a 1 :b 2}"
         );
         assert_eq!(
-            eval_repr("(let [m {:a 1 :b 2}] (do (del! m :a) m))"),
-            "{:b 2}"
+            eval_repr("(let [m @{:a 1 :b 2}] (do (del! m :a) m))"),
+            "@{:b 2}"
         );
-        assert_eq!(eval_ok("(let [m {:a 1 :b 2}] (del! m :a))"), Value::int(1));
+        assert_eq!(eval_ok("(let [m @{:a 1 :b 2}] (del! m :a))"), Value::int(1));
     }
 
     #[test]
     fn mutable_map_keys_are_rejected() {
         assert_eq!(
-            eval("(let [m {}] (put! m [1] :x))").unwrap_err().kind(),
-            "key"
+            eval("(let [m @{}] (put! m @[1] :x))").unwrap_err().kind(),
+            "hash"
         );
-        assert_eq!(eval("{[1] :x}").unwrap_err().kind(), "key");
+        assert_eq!(eval("{@[1] :x}").unwrap_err().kind(), "hash");
     }
 
     #[test]
@@ -4944,45 +5354,45 @@ mod tests {
             Value::int(3)
         );
         assert_eq!(
-            eval_ok("(let [v [10 20 30 40] s (slice v 1 3)] (do (put! s 0 99) (get v 1)))"),
+            eval_ok("(let [v @[10 20 30 40] s (slice v 1 3)] (do (put! s 0 99) (get v 1)))"),
             Value::int(99)
         );
         assert_eq!(
-            eval_ok("(let [v [10 20 30 40] s (slice v 1 3)] (do (put! v 2 77) (get s 1)))"),
+            eval_ok("(let [v @[10 20 30 40] s (slice v 1 3)] (do (put! v 2 77) (get s 1)))"),
             Value::int(77)
         );
         assert_eq!(
             eval_repr(
-                "(let [v [1 2 3 4 5] s1 (slice v 1 5) s2 (slice s1 1 3)] (do (put! s2 0 30) v))"
+                "(let [v @[1 2 3 4 5] s1 (slice v 1 5) s2 (slice s1 1 3)] (do (put! s2 0 30) v))"
             ),
-            "[1 2 30 4 5]"
+            "@[1 2 30 4 5]"
         );
     }
 
     #[test]
     fn copy_is_shallow_deepcopy_is_deep() {
         let shallow =
-            "(let [m {:a {:b 1}} c (copy m)] (do (put! (get m :a) :b 2) (get (get c :a) :b)))";
+            "(let [m @{:a @{:b 1}} c (copy m)] (do (put! (get m :a) :b 2) (get (get c :a) :b)))";
         assert_eq!(eval_ok(shallow), Value::int(2));
         let deep =
-            "(let [m {:a {:b 1}} c (deepcopy m)] (do (put! (get m :a) :b 2) (get (get c :a) :b)))";
+            "(let [m @{:a @{:b 1}} c (deepcopy m)] (do (put! (get m :a) :b 2) (get (get c :a) :b)))";
         assert_eq!(eval_ok(deep), Value::int(1));
     }
 
     #[test]
     fn deepcopy_rejects_cycles() {
-        let err = eval("(let [v [1]] (do (put! v 0 v) (deepcopy v)))").unwrap_err();
+        let err = eval("(let [v @[1]] (do (put! v 0 v) (deepcopy v)))").unwrap_err();
         assert_eq!(err.kind(), "copy");
     }
 
     #[test]
     fn gep_and_swap() {
-        let source = "(let [m {:a 1} r (gep m :a)] (do (swap! r (fn [v] (+ v 10))) (get m :a)))";
+        let source = "(let [m @{:a 1} r (gep m :a)] (do (swap! r (fn [v] (+ v 10))) (get m :a)))";
         assert_eq!(eval_ok(source), Value::int(11));
-        let source = "(let [m {:a 1} r (gep m :a)] (do (inc! r) (get m :a)))";
+        let source = "(let [m @{:a 1} r (gep m :a)] (do (inc! r) (get m :a)))";
         assert_eq!(eval_ok(source), Value::int(2));
-        assert_eq!(eval_ok("(let [m {:a 1}] (gep m :b))"), Value::NIL);
-        assert_eq!(eval_ok("(let [m {:a 1} r (gep m :a)] @r)"), Value::int(1));
+        assert_eq!(eval_ok("(let [m @{:a 1}] (gep m :b))"), Value::NIL);
+        assert_eq!(eval_ok("(let [m @{:a 1} r (gep m :a)] @r)"), Value::int(1));
     }
 
     #[test]
@@ -5051,10 +5461,10 @@ mod tests {
 
     #[test]
     fn equality_detects_cycles() {
-        let source = "(let [a [1] b [1]] (do (put! a 0 a) (put! b 0 b) (= a b)))";
+        let source = "(let [a @[1] b @[1]] (do (put! a 0 a) (put! b 0 b) (= a b)))";
         assert_eq!(eval(source).unwrap_err().kind(), "cycle");
         assert_eq!(
-            eval_ok("(let [v [1]] (do (put! v 0 v) (= v v)))"),
+            eval_ok("(let [v @[1]] (do (put! v 0 v) (= v v)))"),
             Value::bool(true)
         );
     }
@@ -5080,7 +5490,7 @@ mod tests {
         let source = "(do (defprotocol Greet (greet [x])) \
                       (extend-type Int Greet (greet [x] \"int\")) \
                       (extend-type Vector Greet (greet [x] \"vec\")) \
-                      (str (greet 1) (greet [1])))";
+                      (str (greet 1) (greet @[1])))";
         assert_eq!(eval_repr(source), "\"intvec\"");
     }
 
@@ -5134,7 +5544,7 @@ mod tests {
             "3"
         );
         assert_eq!(
-            eval_repr("(do (extend-type Vector Sized (len [self] 999)) (len [1 2 3]))"),
+            eval_repr("(do (extend-type Vector Sized (len [self] 999)) (len @[1 2 3]))"),
             "3"
         );
         assert_eq!(
@@ -5175,7 +5585,8 @@ mod tests {
 
     #[test]
     fn type_and_isa_predicates() {
-        assert_eq!(eval_ok("(isa? [1] Vector)"), Value::bool(true));
+        assert_eq!(eval_ok("(isa? [1] Tuple)"), Value::bool(true));
+        assert_eq!(eval_ok("(isa? @[1] Vector)"), Value::bool(true));
         assert_eq!(eval_ok("(isa? 5 Int)"), Value::bool(true));
         assert_eq!(eval_ok("(isa? 5 Float)"), Value::bool(false));
         assert_eq!(eval_ok("(type? (type 5))"), Value::bool(true));
@@ -5219,10 +5630,10 @@ mod tests {
             eval_repr("(let [(and (pred (fn [x] (= x 5))) f) 5] f)"),
             "5"
         );
-        assert_eq!(eval_repr("(let [(or (Int s) (Vector s)) [:a]] s)"), "[:a]");
-        assert_eq!(eval_repr("(let [(or (Int s) (Vector s)) 5] s)"), "5");
+        assert_eq!(eval_repr("(let [(or (Int s) (Tuple s)) [:a]] s)"), "[:a]");
+        assert_eq!(eval_repr("(let [(or (Int s) (Tuple s)) 5] s)"), "5");
         assert_eq!(
-            eval("(let [(or (Int s) (Vector s)) \"x\"] s)")
+            eval("(let [(or (Int s) (Tuple s)) \"x\"] s)")
                 .unwrap_err()
                 .kind(),
             "bind"
@@ -5506,10 +5917,14 @@ mod tests {
         let dotted = vm.alloc_cons(Value::int(1), Value::int(2));
         assert_eq!(vm.repr(dotted), "(1 . 2)");
         let vec = vm.alloc_vector(vec![Value::int(1), Value::int(2)]);
-        assert_eq!(vm.repr(vec), "[1 2]");
+        assert_eq!(vm.repr(vec), "@[1 2]");
+        let tup = vm.alloc_tuple(vec![Value::int(1), Value::int(2)]);
+        assert_eq!(vm.repr(tup), "[1 2]");
         let key = vm.alloc_keyword("a");
         let map = vm.alloc_map(vec![(key, Value::int(1))]);
-        assert_eq!(vm.repr(map), "{:a 1}");
+        assert_eq!(vm.repr(map), "@{:a 1}");
+        let struct_ = vm.alloc_struct(vec![(key, Value::int(1))]);
+        assert_eq!(vm.repr(struct_), "{:a 1}");
     }
 
     #[test]
@@ -5558,7 +5973,7 @@ mod tests {
 
     /// A Langsam expression building a map with distinct integer keys `0..n`.
     fn build_map_source(n: usize) -> String {
-        format!("(let [m {{}}] (each (fn [i] (put! m i i)) (range {n})) m)")
+        format!("(let [m @{{}}] (each (fn [i] (put! m i i)) (range {n})) m)")
     }
 
     #[test]
@@ -5579,7 +5994,7 @@ mod tests {
 
     #[test]
     fn updating_an_existing_key_does_not_promote() {
-        let source = "(let [m {}] (each (fn [i] (put! m i i)) (range 32)) (put! m 0 :updated) m)";
+        let source = "(let [m @{}] (each (fn [i] (put! m i i)) (range 32)) (put! m 0 :updated) m)";
         let (mut vm, m) = evaluate(source);
         assert!(!map_is_promoted(&vm, m));
         let updated = vm.alloc_keyword("updated");
@@ -5592,7 +6007,7 @@ mod tests {
 
     #[test]
     fn promoted_lookup_update_delete_and_reinsert() {
-        let source = "(let [m {}] (each (fn [i] (put! m i i)) (range 40)) \
+        let source = "(let [m @{}] (each (fn [i] (put! m i i)) (range 40)) \
                       (put! m 7 :seven) (del! m 3) (del! m 39) \
                       (put! m 3 :reinserted) \
                       (list (get m 7) (get m 3) (contains? m 3) (contains? m 39) (len m)))";
@@ -5604,7 +6019,7 @@ mod tests {
         let mut vm = Vm::new();
         let m = vm
             .eval_str(
-                "(let [m {}] (each (fn [i] (put! m i i)) (range 35)) \
+                "(let [m @{}] (each (fn [i] (put! m i i)) (range 35)) \
                  (del! m 0) (del! m 34) (put! m 0 :first) m)",
             )
             .unwrap();
@@ -5625,14 +6040,14 @@ mod tests {
     #[test]
     fn map_equality_is_order_independent_across_representations() {
         assert_eq!(eval_ok("(= {:a 1 :b 2} {:b 2 :a 1})"), Value::bool(true));
-        let source = "(= (let [m {}] (each (fn [i] (put! m i i)) (range 40)) m) \
-                       (let [m {}] (each (fn [i] (put! m (- 39 i) (- 39 i))) (range 40)) m))";
+        let source = "(= (let [m @{}] (each (fn [i] (put! m i i)) (range 40)) m) \
+                       (let [m @{}] (each (fn [i] (put! m (- 39 i) (- 39 i))) (range 40)) m))";
         assert_eq!(eval_ok(source), Value::bool(true));
     }
 
     #[test]
     fn forced_hash_collision_is_resolved_by_equality() {
-        let vm = Vm::new();
+        let mut vm = Vm::new();
         let mut promoted = PromotedMap {
             entries: Vec::new(),
             index: HashMap::new(),
@@ -5675,7 +6090,7 @@ mod tests {
 
     #[test]
     fn promoted_map_hashes_list_keys() {
-        let source = "(let [m {}] (each (fn [i] (put! m i i)) (range 35)) \
+        let source = "(let [m @{}] (each (fn [i] (put! m i i)) (range 35)) \
                        (put! m (list 1 2) :list) \
                        (list (get m (list 1 2)) (get m 7) (contains? m (list 1 2)) (len m)))";
         assert_eq!(eval_repr(source), "(:list 7 true 36)");
@@ -5683,22 +6098,22 @@ mod tests {
 
     #[test]
     fn mutable_values_are_rejected_recursively_in_list_keys() {
-        assert_eq!(eval("{[1] :x}").unwrap_err().kind(), "key");
-        assert_eq!(eval("{(list 1 [2]) :x}").unwrap_err().kind(), "key");
-        assert_eq!(eval("{(list (list [1])) :x}").unwrap_err().kind(), "key");
-        assert_eq!(eval("{(list 1 (buffer 2)) :x}").unwrap_err().kind(), "key");
-        assert_eq!(eval("{(list 1 {:a 2}) :x}").unwrap_err().kind(), "key");
+        assert_eq!(eval("{@[1] :x}").unwrap_err().kind(), "hash");
+        assert_eq!(eval("{(list 1 @[2]) :x}").unwrap_err().kind(), "hash");
+        assert_eq!(eval("{(list (list @[1])) :x}").unwrap_err().kind(), "hash");
+        assert_eq!(eval("{(list 1 (buffer 2)) :x}").unwrap_err().kind(), "hash");
+        assert_eq!(eval("{(list 1 @{:a 2}) :x}").unwrap_err().kind(), "hash");
         let promoted =
-            "(let [m {}] (each (fn [i] (put! m i i)) (range 33)) (put! m (list 1 [2]) :x))";
-        assert_eq!(eval(promoted).unwrap_err().kind(), "key");
+            "(let [m @{}] (each (fn [i] (put! m i i)) (range 33)) (put! m (list 1 @[2]) :x))";
+        assert_eq!(eval(promoted).unwrap_err().kind(), "hash");
     }
 
     #[test]
     fn invalid_lookup_keys_are_absent_not_errors() {
         assert_eq!(eval_ok("(get {:a 1} [1])"), Value::NIL);
         assert_eq!(eval_ok("(contains? {:a 1} [1])"), Value::bool(false));
-        assert_eq!(eval_ok("(del! (let [m {:a 1}] m) [1])"), Value::NIL);
-        let source = "(let [m {}] (each (fn [i] (put! m i i)) (range 35)) \
+        assert_eq!(eval_ok("(del! (let [m @{:a 1}] m) [1])"), Value::NIL);
+        let source = "(let [m @{}] (each (fn [i] (put! m i i)) (range 35)) \
                        (list (get m [1 2]) (contains? m {:a 1}) (del! m (buffer 1))))";
         assert_eq!(eval_repr(source), "(nil false nil)");
     }
@@ -5742,7 +6157,7 @@ mod tests {
     #[test]
     fn map_literals_and_put_follow_the_same_promotion_rule() {
         let literal = |n: usize| {
-            let mut source = String::from("{");
+            let mut source = String::from("@{");
             for i in 0..n {
                 source.push_str(&format!("{i} {i} "));
             }
@@ -5760,7 +6175,7 @@ mod tests {
     fn promoted_iteration_keys_and_vals_skip_tombstones_in_order() {
         let mut vm = Vm::new();
         let m = vm
-            .eval_str("(let [m {}] (each (fn [i] (put! m i i)) (range 35)) (del! m 10) m)")
+            .eval_str("(let [m @{}] (each (fn [i] (put! m i i)) (range 35)) (del! m 10) m)")
             .unwrap();
         let entries = vm.map_entries(m.as_ref_id().unwrap()).unwrap();
         let keys: Vec<i64> = entries
@@ -5774,12 +6189,13 @@ mod tests {
         assert_eq!(keys, expected);
 
         let iterator = vm.make_iterator(m).unwrap();
-        assert_eq!(vm.repr(vm.deref_value(iterator).unwrap()), "[0 0]");
+        let first = vm.deref_value(iterator).unwrap();
+        assert_eq!(vm.repr(first), "@[0 0]");
     }
 
     #[test]
     fn gep_and_set_ref_work_on_promoted_maps() {
-        let source = "(let [m {}] (each (fn [i] (put! m i i)) (range 35)) \
+        let source = "(let [m @{}] (each (fn [i] (put! m i i)) (range 35)) \
                       (set-ref (gep m 7) :seven) \
                       (list (get m 7) (gep m 100)))";
         assert_eq!(eval_repr(source), "(:seven nil)");
@@ -5790,7 +6206,7 @@ mod tests {
         let mut vm = Vm::new();
         let copy = vm
             .eval_str(
-                "(let [m {}] (each (fn [i] (put! m i i)) (range 35)) (del! m 0) (del! m 5) (copy m))",
+                "(let [m @{}] (each (fn [i] (put! m i i)) (range 35)) (del! m 0) (del! m 5) (copy m))",
             )
             .unwrap();
         assert_eq!(vm.value_len(copy).unwrap(), 33);
@@ -5798,7 +6214,7 @@ mod tests {
 
         let compact = vm
             .eval_str(
-                "(let [m {}] (each (fn [i] (put! m i i)) (range 33)) (del! m 0) (del! m 5) (deepcopy m))",
+                "(let [m @{}] (each (fn [i] (put! m i i)) (range 33)) (del! m 0) (del! m 5) (deepcopy m))",
             )
             .unwrap();
         assert_eq!(vm.value_len(compact).unwrap(), 31);
@@ -5810,7 +6226,7 @@ mod tests {
     fn gc_traces_promoted_maps() {
         let mut vm = Vm::new();
         let map = vm
-            .eval_str("(let [m {}] (each (fn [i] (put! m (str i) (list i))) (range 64)) m)")
+            .eval_str("(let [m @{}] (each (fn [i] (put! m (str i) (list i))) (range 64)) m)")
             .unwrap();
         vm.push_root(map);
         vm.gc();

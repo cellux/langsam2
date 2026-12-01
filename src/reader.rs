@@ -168,12 +168,20 @@ impl<'v, 's> Reader<'v, 's> {
         let byte = self.peek().expect("read_form called at end of input");
         match byte {
             b'(' => self.read_list(),
-            b'[' => self.read_vector(),
-            b'{' => self.read_map(),
+            b'[' => self.read_vector(false),
+            b'{' => self.read_map(false),
             b'"' => self.read_string_literal(),
             b'\'' => self.read_wrapped("quote"),
             b'`' => self.read_wrapped("quasiquote"),
             b',' => self.read_unquote(),
+            b'@' if self.peek_at(1) == Some(b'[') => {
+                self.pos += 1;
+                self.read_vector(true)
+            }
+            b'@' if self.peek_at(1) == Some(b'{') => {
+                self.pos += 1;
+                self.read_map(true)
+            }
             b'@' => self.read_wrapped("deref"),
             b'#' if self.peek_at(1) == Some(b'\\') => self.read_char(),
             b':' => self.read_keyword(),
@@ -271,7 +279,7 @@ impl<'v, 's> Reader<'v, 's> {
         }
     }
 
-    fn read_vector(&mut self) -> Result<Value> {
+    fn read_vector(&mut self, mutable: bool) -> Result<Value> {
         self.pos += 1; // '['
         let mut items = Vec::new();
         loop {
@@ -285,10 +293,14 @@ impl<'v, 's> Reader<'v, 's> {
                 _ => items.push(self.read_form()?),
             }
         }
-        Ok(self.vm.alloc_vector(items))
+        Ok(if mutable {
+            self.vm.alloc_vector(items)
+        } else {
+            self.vm.alloc_tuple(items)
+        })
     }
 
-    fn read_map(&mut self) -> Result<Value> {
+    fn read_map(&mut self, mutable: bool) -> Result<Value> {
         self.pos += 1; // '{'
         let mut items = Vec::new();
         loop {
@@ -310,7 +322,11 @@ impl<'v, 's> Reader<'v, 's> {
         while let (Some(key), Some(value)) = (iter.next(), iter.next()) {
             entries.push((key, value));
         }
-        Ok(self.vm.alloc_map(entries))
+        Ok(if mutable {
+            self.vm.alloc_map(entries)
+        } else {
+            self.vm.alloc_struct(entries)
+        })
     }
 
     fn read_string_literal(&mut self) -> Result<Value> {
