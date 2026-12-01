@@ -172,7 +172,13 @@
 (assert (= (eq 1 1) true))
 (assert (= (= 1 1u) false))
 (assert (= (not= 1 2) true))
-(assert (raises? 'proto (fn [] (cmp "a" "b"))))  ; strings are not Comparable
+
+; Strings compare lexicographically by Unicode codepoint; mixed types do not.
+(assert (= (cmp "a" "b") -1))
+(assert (= (cmp "a" "a") 0))
+(assert (= (cmp "b" "a") 1))
+(assert (= (< "a" "b") true))
+(assert (raises? 'proto (fn [] (cmp "a" 1))))
 
 ; ---------------------------------------------------------------------------
 ; 4. Strings, chars, and formatting

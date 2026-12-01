@@ -301,7 +301,7 @@ bindings.
 | `(apply f args)` | Call `f` with the elements of the list/vector `args`. |
 | `(nreverse coll)` | A list of the elements of `coll` reversed (lists are immutable in v2). |
 | `(eq a b)` | Identity/equivalence equality (immediates by value, heap values by handle, NaN-equal floats). |
-| `(cmp a b)` | `-1`/`0`/`1` via the `Comparable` protocol or numeric order. |
+| `(cmp a b)` | `-1`/`0`/`1` via the `Comparable` protocol, string order, or numeric order. |
 | `(read-string s)` | Read exactly one form from a string, rejecting trailing input. |
 | `(symbol x)` / `(keyword x)` | Intern a symbol/keyword from a symbol, keyword, or string. |
 

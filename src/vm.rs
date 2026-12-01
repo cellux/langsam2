@@ -446,6 +446,16 @@ impl Vm {
         self.alloc_symbol(&name)
     }
 
+    fn string_value(&self, value: Value) -> Option<&str> {
+        match value {
+            Value::Ref(id) => match self.heap.get(id) {
+                Object::String(text) => Some(text),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     /// The string form of a value for `str`/`format`.
     pub(crate) fn string_form(&self, value: Value) -> String {
         match value {
@@ -2707,6 +2717,9 @@ impl Vm {
                 }
             };
             return Ok(ordering_matches(op, ordering));
+        }
+        if let (Some(lhs), Some(rhs)) = (self.string_value(lhs), self.string_value(rhs)) {
+            return Ok(ordering_matches(op, lhs.chars().cmp(rhs.chars())));
         }
         if let Some(ordering) = numeric_cmp(lhs, rhs) {
             return Ok(ordering_matches(op, ordering));
