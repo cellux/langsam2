@@ -11,7 +11,7 @@
 (declare
   nil? some? boolean? integer? uint? float? string? char? symbol? keyword?
   cons? vector? map? buffer? function? number? identity min max
-  -> ->> as-> doto count map filter reduce each some every concat reverse sort
+  -> ->> as-> doto count map filter reduce each some every concat sort
   keys vals range -range -insert for -for -as-> -doto -case member?)
 
 ; --- predicates --------------------------------------------------------
@@ -145,7 +145,7 @@
     (while it
       (set! result (cons (f (deref it)) result))
       (set! it (next it)))
-    (nreverse result)))
+    (reverse result)))
 
 (defn filter [f coll]
   (let [result nil
@@ -154,7 +154,7 @@
       (let [item (deref it)]
         (if (f item) (set! result (cons item result))))
       (set! it (next it)))
-    (nreverse result)))
+    (reverse result)))
 
 (defn reduce [f init coll]
   (let [result init
@@ -200,9 +200,7 @@
 (defn concat [& colls]
   (let [result nil]
     (each (fn [coll] (each (fn [item] (set! result (cons item result))) coll)) colls)
-    (nreverse result)))
-
-(defn reverse [coll] (nreverse coll))
+    (reverse result)))
 
 (defn -insert [x sorted]
   (if (nil? sorted)
@@ -222,7 +220,7 @@
     (while it
       (let [[k _] (deref it)] (set! result (cons k result)))
       (set! it (next it)))
-    (nreverse result)))
+    (reverse result)))
 
 (defn vals [m]
   (let [result nil
@@ -230,12 +228,12 @@
     (while it
       (let [[_ v] (deref it)] (set! result (cons v result)))
       (set! it (next it)))
-    (nreverse result)))
+    (reverse result)))
 
 (defn -range [i end step acc]
   (if (if (> step 0) (< i end) (> i end))
       (-range (+ i step) end step (cons i acc))
-      (nreverse acc)))
+      (reverse acc)))
 
 (defn range [& args]
   (let [n (count args)]

@@ -492,7 +492,7 @@ C). `swap!`/`inc!`/`dec!` are **macros** over `set!`/`deref`. `throw`, `eval`,
 ### Core native functions (Rust, always present)
 
 - Arithmetic/comparison: `+ - * / mod`, `= not= < <= > >=`, `cmp`, `eq`.
-- Cons/list: `cons`, `car`, `cdr`, `list`, `nreverse`. (`setcar`/`setcdr`
+- Cons/list: `cons`, `car`, `cdr`, `list`, `reverse`. (`setcar`/`setcdr`
   removed — lists are immutable in v2.)
 - Collections: `vector`, `map`, `buffer`, `get`, `contains?`, `put!`, `del!`,
   `len`, `slice`, `copy`, `deepcopy`.
@@ -1249,7 +1249,7 @@ required before P7).
 6. **Core library bootstrap order.** `src/core.l` uses only natives, special
    forms, and previously defined macros inside macro bodies (library functions
    are not available at expansion time), and forward-declares functions with
-   `declare`. Added natives: `nreverse`, `eq`, `cmp`, `read-string`, `symbol`,
+   `declare`. Added natives: `reverse`, `eq`, `cmp`, `read-string`, `symbol`,
    `keyword`, `require`, `in-ns`, `alias`, `refer`.
 7. **`map` is the sequence function.** There is no `map` constructor native;
    `{}` literals cover map construction (a small divergence from D6's list).
@@ -1295,7 +1295,7 @@ required before P7).
    recursive for containers, validation-only for `:enum`.
 7. **Libraries vs. natives (handoff).** Multimethods, hierarchies, and schemas
    are library modules. The only new natives are `type-isa?` (the
-   renamed type check) and, from P13, `eq`/`cmp`/`nreverse`/`read-string`/
+   renamed type check) and, from P13, `eq`/`cmp`/`reverse`/`read-string`/
    `symbol`/`keyword`/`require`/`in-ns`/`alias`/`refer`.
 
 ---

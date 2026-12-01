@@ -577,7 +577,7 @@ impl Vm {
         self.define_native("car", native_car);
         self.define_native("cdr", native_cdr);
         self.define_native("list", native_list);
-        self.define_native("nreverse", native_nreverse);
+        self.define_native("reverse", native_reverse);
         self.define_native("vector", native_vector);
         self.define_native("buffer", native_buffer);
         // P9 protocols and types.
@@ -3757,14 +3757,14 @@ fn native_list(vm: &mut Vm, args: &[Value]) -> Result<Value> {
     Ok(build_list(vm, args))
 }
 
-/// `(nreverse coll)`: return a list with the elements of `coll` reversed.
-fn native_nreverse(vm: &mut Vm, args: &[Value]) -> Result<Value> {
+/// `(reverse coll)`: return a list with the elements of `coll` reversed.
+fn native_reverse(vm: &mut Vm, args: &[Value]) -> Result<Value> {
     if args.len() != 1 {
         return Err(arity_error(1, args.len()));
     }
     let items = vm.sequence_items(args[0]).ok_or_else(|| {
         Error::exception(
-            "nreverse",
+            "reverse",
             format!("cannot reverse a {}", vm.type_name(args[0])),
         )
     })?;

@@ -119,8 +119,8 @@ bindings are available unqualified everywhere. It provides (D6):
 - short-circuit `and`/`or`, `when`/`unless`/`cond`/`case`;
 - threading `-> ->> as-> doto`;
 - `identity`, `min`, `max`, `member?`;
-- collections: `count map filter reduce each some every concat reverse sort keys
-  vals range for`;
+- collections: `count map filter reduce each some every concat sort keys vals
+  range for`;
 - `declare`, `def-`, `defrecord`.
 
 ## CLI and REPL (P13)
@@ -299,7 +299,7 @@ bindings.
 | `(deepcopy value)` | Recursive copy; raises `copy` on a cyclic structure. |
 | `(gep coll key)` | A mutable `Reference` into a map entry or vector slot, or `nil` when missing. |
 | `(apply f args)` | Call `f` with the elements of the list/vector `args`. |
-| `(nreverse coll)` | A list of the elements of `coll` reversed (lists are immutable in v2). |
+| `(reverse coll)` | A list of the elements of `coll` reversed (lists are immutable in v2). |
 | `(eq a b)` | Identity/equivalence equality (immediates by value, heap values by handle, NaN-equal floats). |
 | `(cmp a b)` | `-1`/`0`/`1` via the `Comparable` protocol, string order, or numeric order. |
 | `(read-string s)` | Read exactly one form from a string, rejecting trailing input. |

@@ -206,12 +206,12 @@
 ; ---------------------------------------------------------------------------
 ;
 ; Lists are immutable. Unlike Clojure, `get`/`slice` do not index a list; walk
-; one with `car`/`cdr` or iterate it. `nreverse` returns a new reversed list,
+; one with `car`/`cdr` or iterate it. `reverse` returns a new reversed list,
 ; and `nil` is the empty list.
 
 (assert (= (car '(1 2 3)) 1))
 (assert (= (cdr '(1 2 3)) '(2 3)))
-(assert (= (nreverse '(1 2 3)) '(3 2 1)))
+(assert (= (reverse '(1 2 3)) '(3 2 1)))
 (assert (= (len nil) 0))
 
 ; Vectors: `get` indexes (negatives from the end), `put!`/`del!` mutate, and
@@ -274,7 +274,7 @@
   (while it
     (set! acc (cons (deref it) acc))
     (set! it (next it)))
-  (assert (= (nreverse acc) '(1 2 3))))
+  (assert (= (reverse acc) '(1 2 3))))
 
 ; Iterating a map yields `[key value]` pairs.
 (assert (= (map (fn [pair] pair) {:a 1 :b 2}) '([:a 1] [:b 2])))
@@ -310,7 +310,7 @@
   (while (< i 3)
     (set! acc (cons i acc))
     (set! i (+ i 1)))
-  (assert (= (nreverse acc) '(0 1 2))))
+  (assert (= (reverse acc) '(0 1 2))))
 
 ; `set!` re-binds a local, an upvalue, or a Var.
 (let [x 1]
@@ -765,10 +765,10 @@
 (let [acc nil]
   (for [x [1 2] y [10 20]]
     (set! acc (cons (list x y) acc)))
-  (assert (= (nreverse acc) '((1 10) (1 20) (2 10) (2 20)))))
+  (assert (= (reverse acc) '((1 10) (1 20) (2 10) (2 20)))))
 (let [acc nil]
   (each (fn [x] (set! acc (cons x acc))) [1 2 3])
-  (assert (= (nreverse acc) '(1 2 3))))
+  (assert (= (reverse acc) '(1 2 3))))
 
 ; `declare` forward-declares names; `def-` defines a private Var; `defrecord`
 ; is a convenience alias for `deftype`.
