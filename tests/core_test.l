@@ -191,7 +191,8 @@
 (assert (= (get "abc" 0) #\a))
 (assert (= (get "abc" -1) #\c))
 (assert (= (str (slice "abcd" 1 3)) "bc"))  ; a StringSlice view
-(assert (= (str "a" 1 :k [2]) "a1k[2]"))
+(assert (= (str "a" 1 :k [2]) "a1:k[2]"))
+(assert (= (str :k) ":k"))
 (assert (= (format "%s|%r|%%" "a" "b") "a|\"b\"|%"))
 (assert (= (name :keyword) "keyword"))
 (assert (= (name 'sym) "sym"))
@@ -845,7 +846,7 @@
 (assert (= (coerce [:map [:age Int]] {:age "7"}) {:age 7}))
 (assert (= (try (validate [:map [:age Int]] {:age "old"}) false
                 (catch e (ex-message e)))
-           "at age: expected Int, got String"))
+           "at :age: expected Int, got String"))
 
 ; ---------------------------------------------------------------------------
 ; Done

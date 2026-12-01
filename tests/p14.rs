@@ -115,7 +115,7 @@ fn schema_reports_field_and_reason() {
         "(try (validate [:map [:name String] [:age Int]] {:name \"ada\" :age \"old\"}) \
               (catch e (list (ex-kind e) (ex-message e))))",
     );
-    assert_eq!(value, "(schema \"at age: expected Int, got String\")");
+    assert_eq!(value, "(schema \"at :age: expected Int, got String\")");
 }
 
 #[test]

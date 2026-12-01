@@ -168,7 +168,7 @@ Schemas are ordinary data validated/coerced by `langsam.schema`:
 | `[:enum v ...]` | Is one of the listed values. |
 
 `(validate schema value)` returns the value or raises kind `schema` naming the
-location and reason (e.g. `at age: expected Int, got String`); `(valid? schema
+location and reason (e.g. `at :age: expected Int, got String`); `(valid? schema
 value)` is the boolean form. `(coerce schema value)` applies the documented
 rules — a type descriptor converts through `Type/new`, `:or` tries alternatives
 in order, `:vector`/`:map` coerce their elements/fields, and `:enum` only

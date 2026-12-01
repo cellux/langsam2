@@ -460,9 +460,8 @@ impl Vm {
     pub(crate) fn string_form(&self, value: Value) -> String {
         match value {
             Value::Ref(id) => match self.heap.get(id) {
-                Object::String(text) | Object::Symbol(text) | Object::Keyword(text) => {
-                    text.to_string()
-                }
+                Object::String(text) | Object::Symbol(text) => text.to_string(),
+                Object::Keyword(text) => format!(":{text}"),
                 Object::StringSlice { base, start, end } => match self.heap.get(*base) {
                     Object::String(text) => text.chars().skip(*start).take(*end - *start).collect(),
                     _ => self.repr(value),
@@ -4757,7 +4756,7 @@ mod tests {
         assert_eq!(eval_ok("(len [1 2 3])"), Value::int(3));
         assert_eq!(eval_ok("(len {:a 1 :b 2})"), Value::int(2));
         assert_eq!(eval_ok("(len \"h\u{e9}llo\")"), Value::int(5));
-        assert_eq!(eval_repr("(str \"a\" :b 3)"), "\"ab3\"");
+        assert_eq!(eval_repr("(str \"a\" :b 3)"), "\"a:b3\"");
         assert_eq!(
             eval_repr("(format \"x=%s y=%r\" 1 [2 3])"),
             "\"x=1 y=[2 3]\""
