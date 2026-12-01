@@ -343,8 +343,8 @@ references. To rebind a plain binding use `set!`.
 | `(next it)` | Advance; returns the iterator, or `nil` at the end. |
 
 Iterable: `nil`, lists, tuples, vectors, vector slices, structs and maps
-(yielding `[key value]` pairs), buffers (byte `Int`s), and strings (codepoints as
-`Char`s). Calling
+(yielding immutable `[key value]` tuples), buffers (byte `Int`s), and strings
+(codepoints as `Char`s). Calling
 `deref`/`next` on a consumed iterator raises (`deref`/`next`). `deref` also
 accepts a `Reference` (its value) or a `Cons` cell (its cdr).
 

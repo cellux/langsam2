@@ -1759,15 +1759,7 @@ impl Vm {
                 Object::Cons { .. } => self
                     .list_to_vec(collection)
                     .ok_or_else(|| Error::exception("iter", "cannot iterate an improper list"))?,
-                Object::Map(map) => {
-                    let entries = map.live_entries();
-                    let mut items = Vec::with_capacity(entries.len());
-                    for (key, value) in entries {
-                        items.push(self.alloc_vector(vec![key, value]));
-                    }
-                    items
-                }
-                Object::Struct(map) => {
+                Object::Map(map) | Object::Struct(map) => {
                     let entries = map.live_entries();
                     let mut items = Vec::with_capacity(entries.len());
                     for (key, value) in entries {
@@ -6190,7 +6182,7 @@ mod tests {
 
         let iterator = vm.make_iterator(m).unwrap();
         let first = vm.deref_value(iterator).unwrap();
-        assert_eq!(vm.repr(first), "@[0 0]");
+        assert_eq!(vm.repr(first), "[0 0]");
     }
 
     #[test]

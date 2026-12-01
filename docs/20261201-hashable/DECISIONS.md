@@ -77,3 +77,9 @@ This file records the design decisions that shape the implementation across phas
   table and the `set!` semantics entry). The `deref`/`set-ref!` read/write pair
   is now asymmetric in punctuation, but uniform with the rest of the mutation
   surface.
+
+- **D-S2 — Map and Struct iteration both yield tuples.** Iterating a `Map` or a
+  `Struct` produces immutable `[key value]` tuples. Entries are associations,
+  not mutable containers, so exposing them as tuples avoids a misleading
+  mutable value whose writes would not affect the source map, and keeps the two
+  collection kinds consistent.

@@ -168,3 +168,20 @@ fn vector_and_tuple_constructors() {
     );
     assert_eq!(repr("(= [1 2 3] (tuple 1 2 3) (Tuple @[1 2 3]))"), "true");
 }
+
+#[test]
+fn map_and_struct_iteration_yield_tuples() {
+    assert_eq!(
+        repr("(map (fn [pair] pair) {:a 1 :b 2})"),
+        "([:a 1] [:b 2])"
+    );
+    assert_eq!(
+        repr("(map (fn [pair] pair) @{:a 1 :b 2})"),
+        "([:a 1] [:b 2])"
+    );
+    assert_eq!(repr("(let [it (iter @{:a 1 :b 2})] (tuple? @it))"), "true");
+    assert_eq!(
+        repr("(let [it (iter @{:a 1 :b 2})] (vector? @it))"),
+        "false"
+    );
+}

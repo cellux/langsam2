@@ -332,8 +332,9 @@
     (set! it (next it)))
   (assert (= (reverse acc) '(1 2 3))))
 
-; Iterating a map yields `[key value]` pairs.
+; Iterating a map or struct yields `[key value]` pairs.
 (assert (= (map (fn [pair] pair) {:a 1 :b 2}) '([:a 1] [:b 2])))
+(assert (= (map (fn [pair] pair) @{:a 1 :b 2}) '([:a 1] [:b 2])))
 
 ; `apply` spreads the elements of its list/vector arguments.
 (assert (= (apply + (list 1 2 3)) 6))

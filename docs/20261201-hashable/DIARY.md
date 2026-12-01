@@ -103,3 +103,11 @@ The milestone is complete.
   `native_set_ref` (Rust identifiers cannot contain `!`).
 - Earlier-milestone `DIARY.md`/`DECISIONS.md` entries are historical records and
   were left unchanged; see the superseding decision below.
+
+### Map/struct iteration yields tuples
+
+- `make_iterator` now produces `[key value]` **tuples** for both mutable maps
+  and structs (previously maps produced mutable `[key value]` vectors). This
+  makes `(map f {:a 1})` and `(map f @{:a 1})` agree, and matches the fact that
+  an entry is an immutable association. Updated the one affected assertion in
+  `src/vm.rs`, `CORE.md`, and added `map_and_struct_iteration_yield_tuples`.
