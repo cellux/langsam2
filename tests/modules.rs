@@ -75,7 +75,9 @@ fn missing_module_is_a_require_error() {
 }
 
 fn eval_repr(vm: &mut Vm, source: &str) -> String {
-    let value = vm.eval_str(source).unwrap_or_else(|err| panic!("{source}: {err}"));
+    let value = vm
+        .eval_str(source)
+        .unwrap_or_else(|err| panic!("{source}: {err}"));
     vm.repr(value)
 }
 
@@ -83,19 +85,28 @@ fn eval_repr(vm: &mut Vm, source: &str) -> String {
 fn as_refer_and_rename_install_bindings() {
     let mut vm = vm_with_modules();
     assert_eq!(
-        eval_repr(&mut vm, "(ns one (:require [test.math :as m])) (m/square 5)"),
+        eval_repr(
+            &mut vm,
+            "(ns one (:require [test.math :as m])) (m/square 5)"
+        ),
         "25"
     );
 
     let mut vm = vm_with_modules();
     assert_eq!(
-        eval_repr(&mut vm, "(ns two (:require [test.math :refer [square]])) (square 6)"),
+        eval_repr(
+            &mut vm,
+            "(ns two (:require [test.math :refer [square]])) (square 6)"
+        ),
         "36"
     );
 
     let mut vm = vm_with_modules();
     assert_eq!(
-        eval_repr(&mut vm, "(ns three (:require [test.math :rename {square sq}])) (sq 7)"),
+        eval_repr(
+            &mut vm,
+            "(ns three (:require [test.math :rename {square sq}])) (sq 7)"
+        ),
         "49"
     );
 }

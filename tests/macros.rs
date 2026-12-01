@@ -37,5 +37,8 @@ fn golden_macros() {
         );
         checked += 1;
     }
-    assert!(checked >= 3, "expected several macro fixtures, found {checked}");
+    assert!(
+        checked >= 3,
+        "expected several macro fixtures, found {checked}"
+    );
 }

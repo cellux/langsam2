@@ -57,7 +57,12 @@ impl Vm {
         self.builtin_protocols.get(name).copied()
     }
 
-    pub(crate) fn register_default(&mut self, protocol: ObjId, method: ObjId, implementation: Value) {
+    pub(crate) fn register_default(
+        &mut self,
+        protocol: ObjId,
+        method: ObjId,
+        implementation: Value,
+    ) {
         self.defaults.insert((protocol, method), implementation);
         self.generation += 1;
         self.method_cache.clear();
@@ -189,7 +194,10 @@ pub(crate) fn resolve_protocol_value(vm: &Vm, value: Value) -> Result<ObjId> {
                 })?;
                 match vm.var_value(var) {
                     Value::Ref(id) if matches!(vm.heap.get(id), Object::Protocol { .. }) => Ok(id),
-                    _ => Err(Error::exception("protocol", format!("not a protocol: {name}"))),
+                    _ => Err(Error::exception(
+                        "protocol",
+                        format!("not a protocol: {name}"),
+                    )),
                 }
             }
             _ => Err(Error::exception("protocol", "expected a Protocol")),
@@ -231,7 +239,10 @@ pub(crate) fn native_defprotocol(vm: &mut Vm, args: &[Value]) -> Result<Value> {
             defaults.push((method_name, build_list(vm, &fn_items)));
         }
     }
-    let methods: Vec<Box<str>> = method_names.iter().map(|name| Box::from(name.as_str())).collect();
+    let methods: Vec<Box<str>> = method_names
+        .iter()
+        .map(|name| Box::from(name.as_str()))
+        .collect();
     let protocol_value = vm.alloc_protocol(&name, methods);
     vm.push_root(protocol_value);
     let Value::Ref(protocol_id) = protocol_value else {

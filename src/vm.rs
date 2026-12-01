@@ -14,6 +14,7 @@ use crate::bytecode::{self, FunctionProto, OpCode, UpvalueSpec};
 use crate::error::{Error, Result};
 use crate::gc::{self, GcStats};
 use crate::heap::{Heap, NativeFn, Object, Upvalue, UpvalueState};
+use crate::map::{Map, PromotedMap, INLINE_LIMIT};
 use crate::namespace::{Namespace, Var};
 use crate::reader::{ReadContext, Reader};
 use crate::value::{ObjId, Value};
@@ -198,8 +199,15 @@ impl Vm {
         Value::object(id)
     }
 
+    /// Allocate a map from raw entries.
+    ///
+    /// This is the low-level constructor used by the reader and by copying. It
+    /// preserves entry order, does not deduplicate, and does not validate keys;
+    /// compiled literals and `put!` go through the validating insertion path
+    /// instead. Large raw maps are promoted so lookups stay hash-backed.
     pub fn alloc_map(&mut self, entries: Vec<(Value, Value)>) -> Value {
-        let id = self.alloc_object(Object::Map(entries));
+        let map = self.map_from_raw(entries);
+        let id = self.alloc_object(Object::Map(map));
         Value::object(id)
     }
 
@@ -584,7 +592,10 @@ impl Vm {
         self.define_native_macro("defprotocol", crate::protocols::native_defprotocol);
         self.define_native_macro("extend-type", crate::protocols::native_extend_type);
         self.define_native("extend*", crate::protocols::native_extend_star);
-        self.define_native("register-default", crate::protocols::native_register_default);
+        self.define_native(
+            "register-default",
+            crate::protocols::native_register_default,
+        );
         self.define_native("protocol?", crate::protocols::native_protocol_p);
         self.define_native("type-isa?", crate::types::native_isa);
         self.define_native("type", crate::types::native_type);
@@ -669,9 +680,7 @@ impl Vm {
 
     /// Expand `form` one step (returning it unchanged when not a macro call).
     pub fn macroexpand_1(&mut self, namespace: ObjId, form: Value) -> Result<Value> {
-        Ok(self
-            .try_macroexpand_1(namespace, form)?
-            .unwrap_or(form))
+        Ok(self.try_macroexpand_1(namespace, form)?.unwrap_or(form))
     }
 
     /// Expand `form` repeatedly until its head is no longer a macro.
@@ -738,20 +747,43 @@ impl Vm {
         Value::object(id)
     }
 
-    /// Whether a value may be used as a map key (immutable / hash-stable).
-    fn is_valid_key(&self, value: Value) -> bool {
-        match value {
-            Value::Ref(id) => !matches!(
-                self.heap.get(id),
-                Object::Vector(_)
-                    | Object::VectorSlice { .. }
-                    | Object::Map(_)
-                    | Object::Buffer(_)
-                    | Object::Record { .. }
-                    | Object::Reference { .. }
-            ),
-            _ => true,
+    /// Validate a key for insertion, recursively rejecting mutable or cyclic
+    /// structures nested inside list keys.
+    fn validate_key(&self, value: Value) -> Result<()> {
+        self.validate_key_inner(value, &mut Vec::new())
+    }
+
+    fn validate_key_inner(&self, value: Value, seen: &mut Vec<ObjId>) -> Result<()> {
+        let Value::Ref(id) = value else {
+            return Ok(());
+        };
+        match self.heap.get(id) {
+            Object::Vector(_)
+            | Object::VectorSlice { .. }
+            | Object::Map(_)
+            | Object::Buffer(_)
+            | Object::Record { .. }
+            | Object::Reference { .. } => Err(self.key_error(value)),
+            Object::Cons { car, cdr } => {
+                if seen.contains(&id) {
+                    return Err(Error::exception("cycle", "cyclic structure in map key"));
+                }
+                seen.push(id);
+                self.validate_key_inner(*car, seen)?;
+                self.validate_key_inner(*cdr, seen)?;
+                seen.pop();
+                Ok(())
+            }
+            _ => Ok(()),
         }
+    }
+
+    /// Whether `value` is a stable key whose hash agrees with equality.
+    ///
+    /// Lookups, presence checks, and deletion treat unstable keys as absent
+    /// rather than raising, matching the previous linear-scan behaviour.
+    fn key_is_stable(&self, value: Value) -> bool {
+        self.validate_key(value).is_ok()
     }
 
     fn key_error(&self, value: Value) -> Error {
@@ -761,60 +793,224 @@ impl Vm {
         )
     }
 
-    fn map_index(&self, entries: &[(Value, Value)], key: Value) -> Result<Option<usize>> {
-        for (index, (existing, _)) in entries.iter().enumerate() {
-            if self.equal(*existing, key)? {
-                return Ok(Some(index));
+    /// A deterministic, VM-aware hash of a map key.
+    ///
+    /// The hash is consistent with `=` for every accepted key type: floats
+    /// canonicalize NaNs and signed zeroes, strings hash by content, and lists
+    /// hash recursively. Other heap objects use their stable identity. Cycles
+    /// are broken by hashing the revisited handle instead of looping.
+    fn hash_key(&self, value: Value) -> u64 {
+        self.hash_key_inner(value, &mut Vec::new())
+    }
+
+    fn hash_key_inner(&self, value: Value, seen: &mut Vec<ObjId>) -> u64 {
+        match value {
+            Value::Nil => hash_tag(0),
+            Value::Bool(b) => hash_mix(hash_tag(1), b as u64),
+            Value::Int(i) => hash_mix(hash_tag(2), i as u64),
+            Value::UInt(u) => hash_mix(hash_tag(3), u),
+            Value::Float(f) => {
+                let bits = if f.is_nan() {
+                    f64::NAN.to_bits()
+                } else if f == 0.0 {
+                    0.0f64.to_bits()
+                } else {
+                    f.to_bits()
+                };
+                hash_mix(hash_tag(4), bits)
+            }
+            Value::Char(c) => hash_mix(hash_tag(5), c as u32 as u64),
+            Value::Ref(id) => match self.heap.get(id) {
+                Object::String(text) => hash_bytes(hash_tag(6), text.as_bytes()),
+                Object::Cons { car, cdr } => {
+                    if seen.contains(&id) {
+                        return hash_mix(hash_tag(8), id.index() as u64);
+                    }
+                    seen.push(id);
+                    let inner = hash_mix(
+                        self.hash_key_inner(*car, seen),
+                        self.hash_key_inner(*cdr, seen),
+                    );
+                    seen.pop();
+                    hash_mix(hash_tag(7), inner)
+                }
+                _ => hash_mix(hash_tag(9), id.index() as u64),
+            },
+        }
+    }
+
+    /// Build a map from raw entries without validating keys.
+    fn map_from_raw(&self, entries: Vec<(Value, Value)>) -> Map {
+        if entries.len() <= INLINE_LIMIT {
+            return Map::Small(entries);
+        }
+        Map::Promoted(PromotedMap::from_entries(entries, |key| self.hash_key(key)))
+    }
+
+    /// Find the entry matching `key` in a promoted map, consulting only the
+    /// candidates sharing its hash.
+    fn find_in_promoted(
+        &self,
+        promoted: &PromotedMap,
+        hash: u64,
+        key: Value,
+    ) -> Result<Option<usize>> {
+        if let Some(candidates) = promoted.index.get(&hash) {
+            for &index in candidates {
+                if let Some((candidate, _)) = &promoted.entries[index] {
+                    if self.equal(*candidate, key)? {
+                        return Ok(Some(index));
+                    }
+                }
             }
         }
         Ok(None)
     }
 
-    fn map_get_value(&self, id: ObjId, key: Value) -> Result<Option<Value>> {
-        let Object::Map(entries) = self.heap.get(id) else {
-            return Ok(None);
+    /// Find the entry matching `key`, scanning a compact map or hashing a
+    /// promoted one. Callers must have screened `key` for stability.
+    fn map_lookup_in(&self, map: &Map, key: Value) -> Result<Option<usize>> {
+        match map {
+            Map::Small(entries) => {
+                for (index, (candidate, _)) in entries.iter().enumerate() {
+                    if self.equal(*candidate, key)? {
+                        return Ok(Some(index));
+                    }
+                }
+                Ok(None)
+            }
+            Map::Promoted(promoted) => {
+                let hash = self.hash_key(key);
+                self.find_in_promoted(promoted, hash, key)
+            }
+        }
+    }
+
+    /// Look up `id` in a map, treating an unstable key as absent.
+    fn map_lookup(&self, id: ObjId, key: Value) -> Result<Option<usize>> {
+        let map = match self.heap.get(id) {
+            Object::Map(map) => map,
+            _ => return Ok(None),
         };
-        Ok(self
-            .map_index(entries, key)?
-            .map(|index| entries[index].1))
+        if !self.key_is_stable(key) {
+            return Ok(None);
+        }
+        self.map_lookup_in(map, key)
+    }
+
+    /// Insert or update `key` in `map`, promoting once a new key overflows the
+    /// inline limit. Mutable or cyclic keys are rejected.
+    fn map_insert(&self, map: &mut Map, key: Value, value: Value) -> Result<()> {
+        self.validate_key(key)?;
+        match map {
+            Map::Small(entries) => {
+                let mut existing = None;
+                for (index, (candidate, _)) in entries.iter().enumerate() {
+                    if self.equal(*candidate, key)? {
+                        existing = Some(index);
+                        break;
+                    }
+                }
+                if let Some(index) = existing {
+                    entries[index].1 = value;
+                } else if entries.len() < INLINE_LIMIT {
+                    entries.push((key, value));
+                } else {
+                    let mut all = std::mem::take(entries);
+                    all.push((key, value));
+                    *map = self.map_from_raw(all);
+                }
+                Ok(())
+            }
+            Map::Promoted(promoted) => {
+                let hash = self.hash_key(key);
+                if let Some(index) = self.find_in_promoted(promoted, hash, key)? {
+                    if let Some(slot) = promoted.entries[index].as_mut() {
+                        slot.1 = value;
+                    }
+                } else {
+                    promoted.insert_new(hash, key, value);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn map_get_value(&self, id: ObjId, key: Value) -> Result<Option<Value>> {
+        let index = self.map_lookup(id, key)?;
+        match (index, self.heap.get(id)) {
+            (Some(index), Object::Map(map)) => Ok(map.value_at(index)),
+            _ => Ok(None),
+        }
     }
 
     fn map_contains_key(&self, id: ObjId, key: Value) -> Result<bool> {
-        let Object::Map(entries) = self.heap.get(id) else {
-            return Ok(false);
-        };
-        Ok(self.map_index(entries, key)?.is_some())
+        Ok(self.map_lookup(id, key)?.is_some())
     }
 
     fn map_put(&mut self, id: ObjId, key: Value, value: Value) -> Result<Value> {
-        if !self.is_valid_key(key) {
-            return Err(self.key_error(key));
-        }
-        let existing = match self.heap.get(id) {
-            Object::Map(entries) => self.map_index(entries, key)?,
-            _ => None,
+        let mut map = match self.heap.get_mut(id) {
+            Object::Map(map) => std::mem::replace(map, Map::empty()),
+            _ => return Ok(value),
         };
-        if let Object::Map(entries) = self.heap.get_mut(id) {
-            match existing {
-                Some(index) => entries[index].1 = value,
-                None => entries.push((key, value)),
-            }
+        let result = self.map_insert(&mut map, key, value);
+        if let Object::Map(slot) = self.heap.get_mut(id) {
+            *slot = map;
         }
+        result?;
         Ok(value)
     }
 
     fn map_del(&mut self, id: ObjId, key: Value) -> Result<Value> {
-        let existing = match self.heap.get(id) {
-            Object::Map(entries) => self.map_index(entries, key)?,
-            _ => None,
-        };
-        let Some(index) = existing else {
+        if !self.key_is_stable(key) {
             return Ok(Value::NIL);
+        }
+        let mut map = match self.heap.get_mut(id) {
+            Object::Map(map) => std::mem::replace(map, Map::empty()),
+            _ => return Ok(Value::NIL),
         };
-        if let Object::Map(entries) = self.heap.get_mut(id) {
-            Ok(entries.remove(index).1)
-        } else {
-            Ok(Value::NIL)
+        let result = self.map_delete(&mut map, key);
+        if let Object::Map(slot) = self.heap.get_mut(id) {
+            *slot = map;
+        }
+        result
+    }
+
+    /// Remove `key` from `map`, compacting a small map and tombstoning a
+    /// promoted one. Callers must have screened `key` for stability.
+    fn map_delete(&self, map: &mut Map, key: Value) -> Result<Value> {
+        match map {
+            Map::Small(entries) => {
+                let mut existing = None;
+                for (index, (candidate, _)) in entries.iter().enumerate() {
+                    if self.equal(*candidate, key)? {
+                        existing = Some(index);
+                        break;
+                    }
+                }
+                Ok(existing
+                    .map(|index| entries.remove(index).1)
+                    .unwrap_or(Value::NIL))
+            }
+            Map::Promoted(promoted) => {
+                let hash = self.hash_key(key);
+                if let Some(index) = self.find_in_promoted(promoted, hash, key)? {
+                    let value = promoted.entries[index]
+                        .take()
+                        .map(|(_, value)| value)
+                        .unwrap_or(Value::NIL);
+                    if let Some(bucket) = promoted.index.get_mut(&hash) {
+                        bucket.retain(|&candidate| candidate != index);
+                        if bucket.is_empty() {
+                            promoted.index.remove(&hash);
+                        }
+                    }
+                    promoted.live -= 1;
+                    Ok(value)
+                } else {
+                    Ok(Value::NIL)
+                }
+            }
         }
     }
 
@@ -824,7 +1020,10 @@ impl Vm {
         if normalized < 0 || normalized as usize >= len {
             return Err(Error::exception(
                 "get",
-                format!("{what} index {index} out of range (0..{})", len.saturating_sub(1)),
+                format!(
+                    "{what} index {index} out of range (0..{})",
+                    len.saturating_sub(1)
+                ),
             ));
         }
         Ok(normalized as usize)
@@ -846,7 +1045,7 @@ impl Vm {
             Value::Nil => Ok(0),
             Value::Ref(id) => match self.heap.get(id) {
                 Object::Vector(items) => Ok(items.len()),
-                Object::Map(entries) => Ok(entries.len()),
+                Object::Map(map) => Ok(map.len()),
                 Object::Buffer(bytes) => Ok(bytes.len()),
                 Object::String(text) => Ok(text.chars().count()),
                 Object::VectorSlice { start, end, .. } => Ok(end - start),
@@ -943,13 +1142,21 @@ impl Vm {
                     _ => false,
                 }),
                 Object::Map(_) => self.map_contains_key(id, key),
-                Object::Buffer(bytes) => Ok(matches!(key, Value::Int(i) if i >= 0 && (i as usize) < bytes.len())),
+                Object::Buffer(bytes) => {
+                    Ok(matches!(key, Value::Int(i) if i >= 0 && (i as usize) < bytes.len()))
+                }
                 Object::String(text) => {
                     let count = text.chars().count();
-                    Ok(matches!(key, Value::Int(i) if { let n = if i < 0 { i + count as i64 } else { i }; n >= 0 && (n as usize) < count }))
+                    Ok(
+                        matches!(key, Value::Int(i) if { let n = if i < 0 { i + count as i64 } else { i }; n >= 0 && (n as usize) < count }),
+                    )
                 }
-                Object::VectorSlice { start, end, .. } => Ok(matches!(key, Value::Int(i) if { let n = if i < 0 { i + (end - start) as i64 } else { i }; n >= 0 && (n as usize) < end - start })),
-                Object::StringSlice { start, end, .. } => Ok(matches!(key, Value::Int(i) if { let n = if i < 0 { i + (end - start) as i64 } else { i }; n >= 0 && (n as usize) < end - start })),
+                Object::VectorSlice { start, end, .. } => Ok(
+                    matches!(key, Value::Int(i) if { let n = if i < 0 { i + (end - start) as i64 } else { i }; n >= 0 && (n as usize) < end - start }),
+                ),
+                Object::StringSlice { start, end, .. } => Ok(
+                    matches!(key, Value::Int(i) if { let n = if i < 0 { i + (end - start) as i64 } else { i }; n >= 0 && (n as usize) < end - start }),
+                ),
                 Object::Record { descriptor, .. } => {
                     Ok(self.record_field_index(*descriptor, key).is_some())
                 }
@@ -1057,12 +1264,15 @@ impl Vm {
         let Value::Ref(id) = collection else {
             return Err(Error::exception(
                 "gep",
-                format!("gep expects a Map or Vector, got {}", self.type_name(collection)),
+                format!(
+                    "gep expects a Map or Vector, got {}",
+                    self.type_name(collection)
+                ),
             ));
         };
         match self.heap.get(id) {
-            Object::Map(entries) => {
-                if self.map_index(entries, key)?.is_some() {
+            Object::Map(_) => {
+                if self.map_lookup(id, key)?.is_some() {
                     Ok(self.alloc_reference(id, key))
                 } else {
                     Ok(Value::NIL)
@@ -1087,7 +1297,10 @@ impl Vm {
         let Value::Ref(id) = reference else {
             return Err(Error::exception(
                 "set",
-                format!("set! expects a Reference, got {}", self.type_name(reference)),
+                format!(
+                    "set! expects a Reference, got {}",
+                    self.type_name(reference)
+                ),
             ));
         };
         let (collection, key) = match self.heap.get(id) {
@@ -1112,7 +1325,10 @@ impl Vm {
         let Value::Ref(id) = collection else {
             return Err(Error::exception(
                 "slice",
-                format!("slice expects a Vector or String, got {}", self.type_name(collection)),
+                format!(
+                    "slice expects a Vector or String, got {}",
+                    self.type_name(collection)
+                ),
             ));
         };
         match self.heap.get(id) {
@@ -1120,7 +1336,11 @@ impl Vm {
                 let (s, e) = Self::normalize_range(items.len(), start, end, "slice")?;
                 Ok(self.alloc_vector_slice(id, s, e))
             }
-            Object::VectorSlice { base, start: bs, end: be } => {
+            Object::VectorSlice {
+                base,
+                start: bs,
+                end: be,
+            } => {
                 let (base, bs) = (*base, *bs);
                 let (s, e) = Self::normalize_range(be - bs, start, end, "slice")?;
                 Ok(self.alloc_vector_slice(base, bs + s, bs + e))
@@ -1130,7 +1350,11 @@ impl Vm {
                 let (s, e) = Self::normalize_range(count, start, end, "slice")?;
                 Ok(self.alloc_string_slice(id, s, e))
             }
-            Object::StringSlice { base, start: bs, end: be } => {
+            Object::StringSlice {
+                base,
+                start: bs,
+                end: be,
+            } => {
                 let (base, bs) = (*base, *bs);
                 let (s, e) = Self::normalize_range(be - bs, start, end, "slice")?;
                 Ok(self.alloc_string_slice(base, bs + s, bs + e))
@@ -1185,8 +1409,8 @@ impl Vm {
                 let items = items.clone();
                 self.alloc_vector(items)
             }
-            Object::Map(entries) => {
-                let entries = entries.clone();
+            Object::Map(map) => {
+                let entries = map.live_entries();
                 self.alloc_map(entries)
             }
             Object::Buffer(bytes) => {
@@ -1263,9 +1487,9 @@ impl Vm {
                 seen.pop();
                 Ok(self.alloc_vector(copied))
             }
-            Object::Map(entries) => {
+            Object::Map(map) => {
                 seen.push(id);
-                let entries = entries.clone();
+                let entries = map.live_entries();
                 let mut copied = Vec::with_capacity(entries.len());
                 for (key, item) in entries {
                     let key = self.deep_copy_inner(key, seen)?;
@@ -1293,11 +1517,11 @@ impl Vm {
                     Object::Vector(items) => items[*start..*end].to_vec(),
                     _ => Vec::new(),
                 },
-                Object::Cons { .. } => self.list_to_vec(collection).ok_or_else(|| {
-                    Error::exception("iter", "cannot iterate an improper list")
-                })?,
-                Object::Map(entries) => {
-                    let entries = entries.clone();
+                Object::Cons { .. } => self
+                    .list_to_vec(collection)
+                    .ok_or_else(|| Error::exception("iter", "cannot iterate an improper list"))?,
+                Object::Map(map) => {
+                    let entries = map.live_entries();
                     let mut items = Vec::with_capacity(entries.len());
                     for (key, value) in entries {
                         items.push(self.alloc_vector(vec![key, value]));
@@ -1345,9 +1569,16 @@ impl Vm {
             ));
         };
         match self.heap.get(id) {
-            Object::Iterator { items, index, consumed } => {
+            Object::Iterator {
+                items,
+                index,
+                consumed,
+            } => {
                 if *consumed || *index >= items.len() {
-                    Err(Error::exception("deref", "attempt to deref a consumed iterator"))
+                    Err(Error::exception(
+                        "deref",
+                        "attempt to deref a consumed iterator",
+                    ))
                 } else {
                     Ok(items[*index])
                 }
@@ -1373,7 +1604,11 @@ impl Vm {
             ));
         };
         match self.heap.get_mut(id) {
-            Object::Iterator { items, index, consumed } => {
+            Object::Iterator {
+                items,
+                index,
+                consumed,
+            } => {
                 if *consumed {
                     return Err(Error::exception(
                         "next",
@@ -1401,7 +1636,10 @@ impl Vm {
             match self.heap.get(id) {
                 Object::Keyword(_) => {
                     let Some(collection) = args.first() else {
-                        return Err(Error::exception("invoke", "keyword call expects a collection"));
+                        return Err(Error::exception(
+                            "invoke",
+                            "keyword call expects a collection",
+                        ));
                     };
                     return self.collection_get(*collection, callee);
                 }
@@ -1550,10 +1788,10 @@ impl Vm {
         }
     }
 
-    /// A copy of a map's entries.
+    /// A copy of a map's live entries.
     pub(crate) fn map_entries(&self, id: ObjId) -> Option<Vec<(Value, Value)>> {
         match self.heap.get(id) {
-            Object::Map(entries) => Some(entries.clone()),
+            Object::Map(map) => Some(map.live_entries()),
             _ => None,
         }
     }
@@ -1609,25 +1847,33 @@ impl Vm {
                 }
                 seen.push((x, y));
                 let mut result = true;
-                'outer: for (kx, vx) in mx {
-                    for (ky, vy) in my {
-                        if self.equal_inner(*kx, *ky, seen)? {
-                            if !self.equal_inner(*vx, *vy, seen)? {
+                for (kx, vx) in mx.iter_live() {
+                    match self.map_lookup_in(my, *kx)? {
+                        Some(index) => {
+                            let vy = my.value_at(index).unwrap_or(Value::NIL);
+                            if !self.equal_inner(*vx, vy, seen)? {
                                 result = false;
-                                break 'outer;
+                                break;
                             }
-                            continue 'outer;
+                        }
+                        None => {
+                            result = false;
+                            break;
                         }
                     }
-                    result = false;
-                    break;
                 }
                 seen.pop();
                 Ok(result)
             }
             (
-                Object::Record { descriptor: dx, fields: fx },
-                Object::Record { descriptor: dy, fields: fy },
+                Object::Record {
+                    descriptor: dx,
+                    fields: fx,
+                },
+                Object::Record {
+                    descriptor: dy,
+                    fields: fy,
+                },
             ) => {
                 if dx != dy || fx.len() != fy.len() {
                     return Ok(false);
@@ -1738,7 +1984,10 @@ impl Vm {
                     let tail: Vec<Value> = items.iter().skip(index).copied().collect();
                     let mut result = Value::NIL;
                     for item in tail.into_iter().rev() {
-                        result = Value::object(self.heap.alloc(Object::Cons { car: item, cdr: result }));
+                        result = Value::object(self.heap.alloc(Object::Cons {
+                            car: item,
+                            cdr: result,
+                        }));
                     }
                     result
                 }
@@ -1882,9 +2131,9 @@ impl Vm {
                     out.push(']');
                     out
                 }
-                Object::Map(entries) => {
+                Object::Map(map) => {
                     let mut out = String::from("{");
-                    for (i, (key, val)) in entries.iter().enumerate() {
+                    for (i, (key, val)) in map.iter_live().enumerate() {
                         if i > 0 {
                             out.push(' ');
                         }
@@ -1938,13 +2187,17 @@ impl Vm {
                 Object::Type { name, .. } => format!("#<Type {name}>"),
                 Object::Protocol { name, .. } => format!("#<Protocol {name}>"),
                 Object::Method { protocol, name } => match self.heap.get(*protocol) {
-                    Object::Protocol { name: protocol_name, .. } => {
+                    Object::Protocol {
+                        name: protocol_name,
+                        ..
+                    } => {
                         format!("#<Method {protocol_name}/{name}>")
                     }
                     _ => format!("#<Method {name}>"),
                 },
                 Object::Var(var) => format!("#<Var {}/{}>", var.namespace, var.name),
-                Object::Exception { payload } => self.repr_inner(*payload, depth + 1),                Object::Namespace(namespace) => {
+                Object::Exception { payload } => self.repr_inner(*payload, depth + 1),
+                Object::Namespace(namespace) => {
                     format!("#<Namespace {}>", namespace.name)
                 }
                 other => format!("#<{}>", other.kind()),
@@ -2249,32 +2502,21 @@ impl Vm {
                 OpCode::LoadNil => self.stack[base + a] = Value::NIL,
                 OpCode::LoadBool => self.stack[base + a] = Value::bool(b != 0),
                 OpCode::NewVector => {
-                    let items: Vec<Value> =
-                        (0..b).map(|i| self.stack[base + a + 1 + i]).collect();
+                    let items: Vec<Value> = (0..b).map(|i| self.stack[base + a + 1 + i]).collect();
                     let id = self.heap.alloc(Object::Vector(items));
                     self.stack[base + a] = Value::object(id);
                 }
                 OpCode::NewMap => {
-                    let mut entries: Vec<(Value, Value)> = Vec::with_capacity(b);
+                    let mut map = Map::empty();
                     for i in 0..b {
                         let key = self.stack[base + a + 1 + 2 * i];
                         let value = self.stack[base + a + 2 + 2 * i];
-                        if !self.is_valid_key(key) {
-                            return Err(self.key_error(key));
-                        }
-                        match self.map_index(&entries, key)? {
-                            Some(index) => entries[index].1 = value,
-                            None => entries.push((key, value)),
-                        }
+                        self.map_insert(&mut map, key, value)?;
                     }
-                    let id = self.heap.alloc(Object::Map(entries));
+                    let id = self.heap.alloc(Object::Map(map));
                     self.stack[base + a] = Value::object(id);
                 }
-                OpCode::Add
-                | OpCode::Sub
-                | OpCode::Mul
-                | OpCode::Div
-                | OpCode::Mod => {
+                OpCode::Add | OpCode::Sub | OpCode::Mul | OpCode::Div | OpCode::Mod => {
                     let lhs = self.stack[base + b];
                     let rhs = self.stack[base + c];
                     let value = self.binary(op, lhs, rhs)?;
@@ -2617,12 +2859,7 @@ impl Vm {
             self.stack.truncate(frame.base);
             return ReturnOutcome::Done(results.first().copied().unwrap_or(Value::NIL));
         }
-        let caller_proto = self
-            .frames
-            .last()
-            .expect("caller frame")
-            .proto
-            .clone();
+        let caller_proto = self.frames.last().expect("caller frame").proto.clone();
         let caller_base = frame.caller_base;
         let dst = caller_base + frame.ret_reg as usize;
         for (i, value) in results.iter().enumerate() {
@@ -2638,10 +2875,7 @@ impl Vm {
         }
     }
 
-    fn closure_parts(
-        &self,
-        value: Value,
-    ) -> Result<(Rc<FunctionProto>, Vec<UpvalueRef>)> {
+    fn closure_parts(&self, value: Value) -> Result<(Rc<FunctionProto>, Vec<UpvalueRef>)> {
         match value {
             Value::Ref(id) => match self.heap.get(id) {
                 Object::Function { proto, upvalues } => Ok((proto.clone(), upvalues.clone())),
@@ -2744,6 +2978,36 @@ impl Vm {
 
 /// Maximum number of steps `macroexpand` performs before giving up.
 const MAX_MACRO_EXPANSIONS: usize = 1000;
+
+/// FNV-1a offset basis, used for deterministic map-key hashing.
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+/// FNV-1a prime.
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+/// Fold `bytes` into a running FNV-1a hash.
+fn fnv_mix(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &byte in bytes {
+        hash ^= byte as u64;
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    hash
+}
+
+/// Start a hash seeded with a type tag, keeping distinct types in distinct
+/// domains.
+fn hash_tag(tag: u64) -> u64 {
+    fnv_mix(FNV_OFFSET, &tag.to_le_bytes())
+}
+
+/// Fold a `u64` into a running hash.
+fn hash_mix(hash: u64, value: u64) -> u64 {
+    fnv_mix(hash, &value.to_le_bytes())
+}
+
+/// Fold a byte string into a running hash.
+fn hash_bytes(hash: u64, bytes: &[u8]) -> u64 {
+    fnv_mix(hash, bytes)
+}
 
 /// Build a proper list from `items`.
 pub(crate) fn build_list(vm: &mut Vm, items: &[Value]) -> Value {
@@ -2852,14 +3116,14 @@ fn native_resolve_symbol(vm: &mut Vm, args: &[Value]) -> Result<Value> {
 }
 
 fn native_with_gensyms(vm: &mut Vm, args: &[Value]) -> Result<Value> {
-    let bindings = *args.first().ok_or_else(|| {
-        Error::exception("syntax", "with-gensyms expects a binding vector")
-    })?;
+    let bindings = *args
+        .first()
+        .ok_or_else(|| Error::exception("syntax", "with-gensyms expects a binding vector"))?;
     let names = match bindings {
         Value::Nil => Vec::new(),
-        Value::Ref(id) => vm.vector_items(id).ok_or_else(|| {
-            Error::exception("syntax", "with-gensyms bindings must be a vector")
-        })?,
+        Value::Ref(id) => vm
+            .vector_items(id)
+            .ok_or_else(|| Error::exception("syntax", "with-gensyms bindings must be a vector"))?,
         _ => {
             return Err(Error::exception(
                 "syntax",
@@ -2869,9 +3133,10 @@ fn native_with_gensyms(vm: &mut Vm, args: &[Value]) -> Result<Value> {
     };
     let mut pairs = Vec::with_capacity(names.len() * 2);
     for name in &names {
-        let text = vm.symbol_name(*name).map(str::to_string).ok_or_else(|| {
-            Error::exception("syntax", "with-gensyms names must be symbols")
-        })?;
+        let text = vm
+            .symbol_name(*name)
+            .map(str::to_string)
+            .ok_or_else(|| Error::exception("syntax", "with-gensyms names must be symbols"))?;
         let prefix = vm.alloc_string(text);
         pairs.push(*name);
         pairs.push(build_call(vm, "gensym", &[prefix]));
@@ -2901,7 +3166,10 @@ fn native_declare(vm: &mut Vm, args: &[Value]) -> Result<Value> {
             .ok_or_else(|| Error::exception("syntax", "declare expects symbols"))?
             .to_string();
         if name.contains('/') {
-            return Err(Error::exception("syntax", "declare names must be unqualified"));
+            return Err(Error::exception(
+                "syntax",
+                "declare names must be unqualified",
+            ));
         }
         vm.ensure_var(vm.current_namespace, &name);
     }
@@ -2934,10 +3202,7 @@ fn define_fn_macro(vm: &mut Vm, args: &[Value], private: bool) -> Result<Value> 
         .map(str::to_string)
         .ok_or_else(|| Error::exception("syntax", "defn name must be a symbol"))?;
     if name.contains('/') {
-        return Err(Error::exception(
-            "syntax",
-            "defn name must be unqualified",
-        ));
+        return Err(Error::exception("syntax", "defn name must be unqualified"));
     }
     let mut rest = &args[1..];
     let mut doc: Option<Box<str>> = None;
@@ -3193,14 +3458,20 @@ fn native_name(vm: &mut Vm, args: &[Value]) -> Result<Value> {
             other => {
                 return Err(Error::exception(
                     "name",
-                    format!("name expects a Symbol, Keyword, or String, got {}", other.kind()),
+                    format!(
+                        "name expects a Symbol, Keyword, or String, got {}",
+                        other.kind()
+                    ),
                 ))
             }
         },
         other => {
             return Err(Error::exception(
                 "name",
-                format!("name expects a Symbol, Keyword, or String, got {}", vm.type_name(other)),
+                format!(
+                    "name expects a Symbol, Keyword, or String, got {}",
+                    vm.type_name(other)
+                ),
             ))
         }
     };
@@ -3223,7 +3494,10 @@ fn native_throw(vm: &mut Vm, args: &[Value]) -> Result<Value> {
 /// `(raise kind fmt & args)`: throw `(cons kind (format fmt args...))`.
 fn native_raise(vm: &mut Vm, args: &[Value]) -> Result<Value> {
     if args.len() < 2 {
-        return Err(Error::exception("syntax", "raise expects a kind and a format"));
+        return Err(Error::exception(
+            "syntax",
+            "raise expects a kind and a format",
+        ));
     }
     let kind = args[0];
     let message = native_format(vm, &args[1..])?;
@@ -3384,7 +3658,10 @@ pub(crate) fn apply_require_options(
             .ok_or_else(|| Error::exception("require", "expected a require option keyword"))?
             .to_string();
         let Some(&value) = options.get(index + 1) else {
-            return Err(Error::exception("require", format!(":{option} needs a value")));
+            return Err(Error::exception(
+                "require",
+                format!(":{option} needs a value"),
+            ));
         };
         match option.as_str() {
             "as" => {
@@ -3523,14 +3800,27 @@ fn native_eval(vm: &mut Vm, args: &[Value]) -> Result<Value> {
 
 fn native_format(vm: &mut Vm, args: &[Value]) -> Result<Value> {
     let Some(template) = args.first().copied() else {
-        return Err(Error::exception("format", "format expects a template string"));
+        return Err(Error::exception(
+            "format",
+            "format expects a template string",
+        ));
     };
     let template = match template {
         Value::Ref(id) => match vm.heap.get(id) {
             Object::String(text) => text.to_string(),
-            _ => return Err(Error::exception("format", "format template must be a String")),
+            _ => {
+                return Err(Error::exception(
+                    "format",
+                    "format template must be a String",
+                ))
+            }
         },
-        _ => return Err(Error::exception("format", "format template must be a String")),
+        _ => {
+            return Err(Error::exception(
+                "format",
+                "format template must be a String",
+            ))
+        }
     };
     let mut out = String::new();
     let mut rest = &args[1..];
@@ -3562,7 +3852,12 @@ fn native_format(vm: &mut Vm, args: &[Value]) -> Result<Value> {
                     format!("unknown format specifier %{other}"),
                 ))
             }
-            None => return Err(Error::exception("format", "dangling % at end of format string")),
+            None => {
+                return Err(Error::exception(
+                    "format",
+                    "dangling % at end of format string",
+                ))
+            }
         }
     }
     Ok(vm.alloc_string(out))
@@ -3648,7 +3943,10 @@ fn native_sub(vm: &mut Vm, args: &[Value]) -> Result<Value> {
 
 fn native_div(vm: &mut Vm, args: &[Value]) -> Result<Value> {
     if args.len() < 2 {
-        return Err(Error::exception("arity", "/ expects at least two arguments"));
+        return Err(Error::exception(
+            "arity",
+            "/ expects at least two arguments",
+        ));
     }
     fold_arith(vm, OpCode::Div, args, Value::int(1))
 }
@@ -3793,7 +4091,10 @@ fn native_buffer(vm: &mut Vm, args: &[Value]) -> Result<Value> {
             other => {
                 return Err(Error::exception(
                     "buffer",
-                    format!("buffer expects integers or strings, got {}", vm.type_name(*other)),
+                    format!(
+                        "buffer expects integers or strings, got {}",
+                        vm.type_name(*other)
+                    ),
                 ))
             }
         }
@@ -3810,9 +4111,9 @@ fn build_do(vm: &mut Vm, body: &[Value]) -> Value {
 }
 
 fn binding_vector(args: &[Value], name: &str) -> Result<Value> {
-    args.first().copied().ok_or_else(|| {
-        Error::exception("syntax", format!("{name} expects a binding vector"))
-    })
+    args.first()
+        .copied()
+        .ok_or_else(|| Error::exception("syntax", format!("{name} expects a binding vector")))
 }
 
 fn native_when_let(vm: &mut Vm, args: &[Value]) -> Result<Value> {
@@ -4179,7 +4480,10 @@ mod tests {
         assert_eq!(eval_ok("(do (while false (do 1 2)) 99)"), Value::int(99));
         let mut vm = Vm::new();
         let text = vm.disassemble_str("(while false 1)").expect("disassemble");
-        assert!(text.contains("JMP"), "while should compile to a jump: {text}");
+        assert!(
+            text.contains("JMP"),
+            "while should compile to a jump: {text}"
+        );
     }
 
     #[test]
@@ -4191,11 +4495,11 @@ mod tests {
             encode(OpCode::LoadI, 1, 0, 0),  // R1 = 0
             encode(OpCode::LoadI, 2, 1, 0),  // R2 = 1
             // loop (pc 3)
-            encode(OpCode::LoadI, 3, 0, 0),  // R3 = 0
-            encode(OpCode::Eq, 4, 0, 3),     // R4 = (R0 == 0)
-            encode(OpCode::JmpIf, 4, 3, 0),  // if R4 -> end (pc 9)
-            encode(OpCode::Add, 1, 1, 0),    // R1 += R0
-            encode(OpCode::Sub, 0, 0, 2),    // R0 -= 1
+            encode(OpCode::LoadI, 3, 0, 0),     // R3 = 0
+            encode(OpCode::Eq, 4, 0, 3),        // R4 = (R0 == 0)
+            encode(OpCode::JmpIf, 4, 3, 0),     // if R4 -> end (pc 9)
+            encode(OpCode::Add, 1, 1, 0),       // R1 += R0
+            encode(OpCode::Sub, 0, 0, 2),       // R0 -= 1
             encode(OpCode::Jmp, 0, 0xFA, 0xFF), // -> pc 3 (offset -6)
             encode(OpCode::Return, 1, 1, 0),
         ];
@@ -4233,10 +4537,7 @@ mod tests {
 
     #[test]
     fn closures_capture_enclosing_locals() {
-        assert_eq!(
-            eval_ok("(((fn [x] (fn [y] (+ x y))) 2) 3)"),
-            Value::int(5)
-        );
+        assert_eq!(eval_ok("(((fn [x] (fn [y] (+ x y))) 2) 3)"), Value::int(5));
         assert_eq!(
             eval_ok("((((fn [x] (fn [y] (fn [z] (+ x (+ y z))))) 1) 2) 3)"),
             Value::int(6)
@@ -4284,7 +4585,10 @@ mod tests {
         let mut vm = Vm::new();
         let value = vm.eval_str(source).expect("recursion should run");
         assert_eq!(value, Value::int(1000));
-        assert!(vm.peak_frames() > 2, "non-tail recursion should nest frames");
+        assert!(
+            vm.peak_frames() > 2,
+            "non-tail recursion should nest frames"
+        );
     }
 
     #[test]
@@ -4465,10 +4769,7 @@ mod tests {
         assert_eq!(eval_repr("((fn [a & rest] rest) 1 2 3)"), "(2 3)");
         assert_eq!(eval_ok("((fn [a & rest] rest) 1)"), Value::NIL);
         assert_eq!(eval_repr("((fn [& rest] rest) 1 2)"), "(1 2)");
-        assert_eq!(
-            eval("((fn [a b] (+ a b)) 1)").unwrap_err().kind(),
-            "arity"
-        );
+        assert_eq!(eval("((fn [a b] (+ a b)) 1)").unwrap_err().kind(), "arity");
         // `&opt` parameters bind defaults and honour the arity range.
         assert_eq!(eval_repr("((fn [a &opt (b 9)] b) 1)"), "9");
         assert_eq!(eval_repr("((fn [a &opt (b 9)] b) 1 2)"), "2");
@@ -4511,8 +4812,7 @@ mod tests {
 
     #[test]
     fn macros_expand_recursively() {
-        let source =
-            "(do (defmacro m [x] `(+ ,x 1)) (defmacro w [x] `(m (* ,x 2))) (w 3))";
+        let source = "(do (defmacro m [x] `(+ ,x 1)) (defmacro w [x] `(m (* ,x 2))) (w 3))";
         assert_eq!(eval_ok(source), Value::int(7));
     }
 
@@ -4523,9 +4823,7 @@ mod tests {
             Value::int(42)
         );
         assert_eq!(
-            eval_ok(
-                "(do (defmacro my-when [c & body] `(if ,c (do ,@body))) (my-when true 1 2 3))"
-            ),
+            eval_ok("(do (defmacro my-when [c & body] `(if ,c (do ,@body))) (my-when true 1 2 3))"),
             Value::int(3)
         );
         assert_eq!(
@@ -4543,8 +4841,8 @@ mod tests {
 
     #[test]
     fn macro_cannot_capture_locals() {
-        let err = eval("(let [x 1] (defmacro m [] x))")
-            .expect_err("expected a macro capture error");
+        let err =
+            eval("(let [x 1] (defmacro m [] x))").expect_err("expected a macro capture error");
         assert_eq!(err.kind(), "syntax");
     }
 
@@ -4557,9 +4855,7 @@ mod tests {
             Value::int(5)
         );
         assert_eq!(
-            eval_ok(
-                "(do (defmacro m [e] (with-gensyms [t] `(let [,t ,e] (+ ,t ,t)))) (m 21))"
-            ),
+            eval_ok("(do (defmacro m [e] (with-gensyms [t] `(let [,t ,e] (+ ,t ,t)))) (m 21))"),
             Value::int(42)
         );
     }
@@ -4590,7 +4886,10 @@ mod tests {
     fn symbol_qualification_helpers() {
         assert_eq!(eval_repr("(qualify-symbol 'gensym)"), "langsam.core/gensym");
         assert_ne!(eval_ok("(resolve-symbol 'gensym)"), Value::NIL);
-        assert_eq!(eval_ok("(resolve-symbol 'definitely-not-bound)"), Value::NIL);
+        assert_eq!(
+            eval_ok("(resolve-symbol 'definitely-not-bound)"),
+            Value::NIL
+        );
     }
 
     // ------------------------------------------------------------------
@@ -4678,8 +4977,7 @@ mod tests {
 
     #[test]
     fn gep_and_swap() {
-        let source =
-            "(let [m {:a 1} r (gep m :a)] (do (swap! r (fn [v] (+ v 10))) (get m :a)))";
+        let source = "(let [m {:a 1} r (gep m :a)] (do (swap! r (fn [v] (+ v 10))) (get m :a)))";
         assert_eq!(eval_ok(source), Value::int(11));
         let source = "(let [m {:a 1} r (gep m :a)] (do (inc! r) (get m :a)))";
         assert_eq!(eval_ok(source), Value::int(2));
@@ -4690,7 +4988,10 @@ mod tests {
     #[test]
     fn set_bang_on_bindings() {
         assert_eq!(eval_ok("(let [x 1] (do (set! x 5) x))"), Value::int(5));
-        assert_eq!(eval_ok("(do (def p8-var 1) (set! p8-var 5) p8-var)"), Value::int(5));
+        assert_eq!(
+            eval_ok("(do (def p8-var 1) (set! p8-var 5) p8-var)"),
+            Value::int(5)
+        );
     }
 
     #[test]
@@ -4709,11 +5010,15 @@ mod tests {
     #[test]
     fn iterator_exhaustion_raises() {
         assert_eq!(
-            eval("(let [it (iter [1])] (do (next it) @it))").unwrap_err().kind(),
+            eval("(let [it (iter [1])] (do (next it) @it))")
+                .unwrap_err()
+                .kind(),
             "deref"
         );
         assert_eq!(
-            eval("(let [it (iter [1])] (do (next it) (next it)))").unwrap_err().kind(),
+            eval("(let [it (iter [1])] (do (next it) (next it)))")
+                .unwrap_err()
+                .kind(),
             "next"
         );
     }
@@ -4737,7 +5042,10 @@ mod tests {
         assert_eq!(eval_ok("(= [1 2 3] [1 2 3])"), Value::bool(true));
         assert_eq!(eval_ok("(= [1 2] [1 3])"), Value::bool(false));
         assert_eq!(eval_ok("(= {:a 1 :b 2} {:b 2 :a 1})"), Value::bool(true));
-        assert_eq!(eval_ok("(= (quote (1 2)) (quote (1 2)))"), Value::bool(true));
+        assert_eq!(
+            eval_ok("(= (quote (1 2)) (quote (1 2)))"),
+            Value::bool(true)
+        );
         assert_eq!(eval_ok("(= (buffer 1 2) (buffer 1 2))"), Value::bool(true));
     }
 
@@ -4800,7 +5108,9 @@ mod tests {
     #[test]
     fn missing_protocol_implementation_raises() {
         assert_eq!(
-            eval("(do (defprotocol P (m [x])) (m 5))").unwrap_err().kind(),
+            eval("(do (defprotocol P (m [x])) (m 5))")
+                .unwrap_err()
+                .kind(),
             "protocol"
         );
     }
@@ -4892,10 +5202,7 @@ mod tests {
         // Non-map associatives fall back to `get`.
         assert_eq!(eval_repr("(let [{x 0} [10 20]] x)"), "10");
         // A non-associative rhs is a bind failure.
-        assert_eq!(
-            eval("(let [{a :a} 5] a)").unwrap_err().kind(),
-            "bind"
-        );
+        assert_eq!(eval("(let [{a :a} 5] a)").unwrap_err().kind(), "bind");
     }
 
     #[test]
@@ -4912,24 +5219,15 @@ mod tests {
             eval_repr("(let [(and (pred (fn [x] (= x 5))) f) 5] f)"),
             "5"
         );
-        assert_eq!(
-            eval_repr("(let [(or (Int s) (Vector s)) [:a]] s)"),
-            "[:a]"
-        );
-        assert_eq!(
-            eval_repr("(let [(or (Int s) (Vector s)) 5] s)"),
-            "5"
-        );
+        assert_eq!(eval_repr("(let [(or (Int s) (Vector s)) [:a]] s)"), "[:a]");
+        assert_eq!(eval_repr("(let [(or (Int s) (Vector s)) 5] s)"), "5");
         assert_eq!(
             eval("(let [(or (Int s) (Vector s)) \"x\"] s)")
                 .unwrap_err()
                 .kind(),
             "bind"
         );
-        assert_eq!(
-            eval_repr("(let [(and v (guard (> v 3))) 4] v)"),
-            "4"
-        );
+        assert_eq!(eval_repr("(let [(and v (guard (> v 3))) 4] v)"), "4");
         assert_eq!(
             eval("(let [(and v (guard (> v 3))) 2] v)")
                 .unwrap_err()
@@ -4940,10 +5238,7 @@ mod tests {
 
     #[test]
     fn quasiquoted_patterns() {
-        assert_eq!(
-            eval_repr("(let [`(a b ,x d) '(a b foo d)] x)"),
-            "foo"
-        );
+        assert_eq!(eval_repr("(let [`(a b ,x d) '(a b foo d)] x)"), "foo");
         assert_eq!(
             eval_repr("(let [`(a b ,@rest) '(a b 1 2 3)] rest)"),
             "(1 2 3)"
@@ -4955,10 +5250,7 @@ mod tests {
     fn optional_parameters_bind_defaults_and_rest() {
         let source = "(let [f (fn [x y &opt (z (+ x y)) & rest] (list x y z rest))] \
                       (list (f 1 2) (f 1 2 3) (f 1 2 3 4 5)))";
-        assert_eq!(
-            eval_repr(source),
-            "((1 2 3 nil) (1 2 3 nil) (1 2 3 (4 5)))"
-        );
+        assert_eq!(eval_repr(source), "((1 2 3 nil) (1 2 3 nil) (1 2 3 (4 5)))");
     }
 
     #[test]
@@ -5022,9 +5314,7 @@ mod tests {
             "(:int 5)"
         );
         assert_eq!(
-            eval_repr(
-                "(try (throw 's) (catch (Int n) :int) (catch (Symbol s) (list :sym s)))"
-            ),
+            eval_repr("(try (throw 's) (catch (Int n) :int) (catch (Symbol s) (list :sym s)))"),
             "(:sym s)"
         );
     }
@@ -5107,14 +5397,13 @@ mod tests {
         assert_eq!(eval_repr("(do (def a 1) (eval '(+ a 1)))"), "2");
         // Lexical locals are not visible to `eval`.
         assert_eq!(
-            eval("(do (def f (fn [x] (eval 'x))) (f 5))").unwrap_err().kind(),
+            eval("(do (def f (fn [x] (eval 'x))) (f 5))")
+                .unwrap_err()
+                .kind(),
             "syntax"
         );
         // Explicit namespace form.
-        assert_eq!(
-            eval_repr("(do (ns other) (def z 9) (eval 'z 'other))"),
-            "9"
-        );
+        assert_eq!(eval_repr("(do (ns other) (def z 9) (eval 'z 'other))"), "9");
     }
 
     #[test]
@@ -5233,5 +5522,304 @@ mod tests {
         let sym = vm.alloc_symbol("s");
         let sym2 = vm.alloc_symbol("s");
         assert_eq!(sym, sym2, "interned symbols are the same object");
+    }
+
+    // ------------------------------------------------------------------
+    // P17 tests: dynamic hash-backed maps
+    // ------------------------------------------------------------------
+
+    fn map_is_promoted(vm: &Vm, value: Value) -> bool {
+        match value {
+            Value::Ref(id) => match vm.heap.get(id) {
+                Object::Map(map) => map.is_promoted(),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    fn map_tombstones(vm: &Vm, value: Value) -> usize {
+        match value {
+            Value::Ref(id) => match vm.heap.get(id) {
+                Object::Map(map) => map.tombstones(),
+                _ => 0,
+            },
+            _ => 0,
+        }
+    }
+
+    fn evaluate(source: &str) -> (Vm, Value) {
+        let mut vm = Vm::new();
+        let value = vm
+            .eval_str(source)
+            .unwrap_or_else(|err| panic!("failed to evaluate {source:?}: {err}"));
+        (vm, value)
+    }
+
+    /// A Langsam expression building a map with distinct integer keys `0..n`.
+    fn build_map_source(n: usize) -> String {
+        format!("(let [m {{}}] (each (fn [i] (put! m i i)) (range {n})) m)")
+    }
+
+    #[test]
+    fn promotion_threshold_is_32_distinct_keys() {
+        let (vm, m) = evaluate(&build_map_source(31));
+        assert!(!map_is_promoted(&vm, m), "31 entries stay compact");
+        assert_eq!(vm.value_len(m).unwrap(), 31);
+
+        let (vm, m) = evaluate(&build_map_source(32));
+        assert!(!map_is_promoted(&vm, m), "32 entries stay compact");
+        assert_eq!(vm.value_len(m).unwrap(), 32);
+
+        let (vm, m) = evaluate(&build_map_source(33));
+        assert!(map_is_promoted(&vm, m), "the 33rd distinct key promotes");
+        assert_eq!(vm.value_len(m).unwrap(), 33);
+        assert_eq!(map_tombstones(&vm, m), 0);
+    }
+
+    #[test]
+    fn updating_an_existing_key_does_not_promote() {
+        let source = "(let [m {}] (each (fn [i] (put! m i i)) (range 32)) (put! m 0 :updated) m)";
+        let (mut vm, m) = evaluate(source);
+        assert!(!map_is_promoted(&vm, m));
+        let updated = vm.alloc_keyword("updated");
+        assert_eq!(
+            vm.map_get_value(m.as_ref_id().unwrap(), Value::int(0))
+                .unwrap(),
+            Some(updated)
+        );
+    }
+
+    #[test]
+    fn promoted_lookup_update_delete_and_reinsert() {
+        let source = "(let [m {}] (each (fn [i] (put! m i i)) (range 40)) \
+                      (put! m 7 :seven) (del! m 3) (del! m 39) \
+                      (put! m 3 :reinserted) \
+                      (list (get m 7) (get m 3) (contains? m 3) (contains? m 39) (len m)))";
+        assert_eq!(eval_repr(source), "(:seven :reinserted true false 39)");
+    }
+
+    #[test]
+    fn insertion_order_survives_promotion_and_deletion() {
+        let mut vm = Vm::new();
+        let m = vm
+            .eval_str(
+                "(let [m {}] (each (fn [i] (put! m i i)) (range 35)) \
+                 (del! m 0) (del! m 34) (put! m 0 :first) m)",
+            )
+            .unwrap();
+        assert!(map_is_promoted(&vm, m));
+        let entries = vm.map_entries(m.as_ref_id().unwrap()).unwrap();
+        let keys: Vec<i64> = entries
+            .iter()
+            .map(|(key, _)| match key {
+                Value::Int(i) => *i,
+                other => panic!("unexpected key {other:?}"),
+            })
+            .collect();
+        let expected: Vec<i64> = (1..=33).chain(std::iter::once(0)).collect();
+        assert_eq!(keys, expected, "delete then reinsert appends the key");
+        assert_eq!(map_tombstones(&vm, m), 2);
+    }
+
+    #[test]
+    fn map_equality_is_order_independent_across_representations() {
+        assert_eq!(eval_ok("(= {:a 1 :b 2} {:b 2 :a 1})"), Value::bool(true));
+        let source = "(= (let [m {}] (each (fn [i] (put! m i i)) (range 40)) m) \
+                       (let [m {}] (each (fn [i] (put! m (- 39 i) (- 39 i))) (range 40)) m))";
+        assert_eq!(eval_ok(source), Value::bool(true));
+    }
+
+    #[test]
+    fn forced_hash_collision_is_resolved_by_equality() {
+        let vm = Vm::new();
+        let mut promoted = PromotedMap {
+            entries: Vec::new(),
+            index: HashMap::new(),
+            live: 0,
+        };
+        promoted.insert_new(7, Value::int(1), Value::int(10));
+        promoted.insert_new(7, Value::int(2), Value::int(20));
+        assert_eq!(
+            vm.find_in_promoted(&promoted, 7, Value::int(1)).unwrap(),
+            Some(0)
+        );
+        assert_eq!(
+            vm.find_in_promoted(&promoted, 7, Value::int(2)).unwrap(),
+            Some(1)
+        );
+        assert_eq!(
+            vm.find_in_promoted(&promoted, 7, Value::int(3)).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn every_supported_key_category_looks_up() {
+        let source = "(list \
+            (get {1 :one} 1) \
+            (get {1.5 :f} 1.5) \
+            (get {#\\a :c} #\\a) \
+            (get {true :t} true) \
+            (get {nil :n} nil) \
+            (get {\"s\" :s} (str \"s\")) \
+            (get {'sym :sym} 'sym) \
+            (get {:kw :kw} :kw) \
+            (get {(list 1 2) :list} (list 1 2)) \
+            (get {(list 1 (list 2 3)) :nested} (list 1 (list 2 3))))";
+        assert_eq!(
+            eval_repr(source),
+            "(:one :f :c :t :n :s :sym :kw :list :nested)"
+        );
+    }
+
+    #[test]
+    fn promoted_map_hashes_list_keys() {
+        let source = "(let [m {}] (each (fn [i] (put! m i i)) (range 35)) \
+                       (put! m (list 1 2) :list) \
+                       (list (get m (list 1 2)) (get m 7) (contains? m (list 1 2)) (len m)))";
+        assert_eq!(eval_repr(source), "(:list 7 true 36)");
+    }
+
+    #[test]
+    fn mutable_values_are_rejected_recursively_in_list_keys() {
+        assert_eq!(eval("{[1] :x}").unwrap_err().kind(), "key");
+        assert_eq!(eval("{(list 1 [2]) :x}").unwrap_err().kind(), "key");
+        assert_eq!(eval("{(list (list [1])) :x}").unwrap_err().kind(), "key");
+        assert_eq!(eval("{(list 1 (buffer 2)) :x}").unwrap_err().kind(), "key");
+        assert_eq!(eval("{(list 1 {:a 2}) :x}").unwrap_err().kind(), "key");
+        let promoted =
+            "(let [m {}] (each (fn [i] (put! m i i)) (range 33)) (put! m (list 1 [2]) :x))";
+        assert_eq!(eval(promoted).unwrap_err().kind(), "key");
+    }
+
+    #[test]
+    fn invalid_lookup_keys_are_absent_not_errors() {
+        assert_eq!(eval_ok("(get {:a 1} [1])"), Value::NIL);
+        assert_eq!(eval_ok("(contains? {:a 1} [1])"), Value::bool(false));
+        assert_eq!(eval_ok("(del! (let [m {:a 1}] m) [1])"), Value::NIL);
+        let source = "(let [m {}] (each (fn [i] (put! m i i)) (range 35)) \
+                       (list (get m [1 2]) (contains? m {:a 1}) (del! m (buffer 1))))";
+        assert_eq!(eval_repr(source), "(nil false nil)");
+    }
+
+    #[test]
+    fn identity_based_keys_use_object_identity() {
+        let source =
+            "(let [f (fn [x] x) g (fn [x] x) m {f :f}] (list (get m f) (get m g) (contains? m f)))";
+        assert_eq!(eval_repr(source), "(:f nil true)");
+    }
+
+    #[test]
+    fn float_keys_canonicalize_nan_and_signed_zero() {
+        let mut vm = Vm::new();
+        let mut entries = vec![
+            (Value::float(0.0), Value::int(1)),
+            (Value::float(f64::NAN), Value::int(2)),
+        ];
+        for i in 0..INLINE_LIMIT {
+            entries.push((Value::int(1000 + i as i64), Value::int(i as i64)));
+        }
+        let map = vm.alloc_map(entries);
+        assert!(map_is_promoted(&vm, map));
+        let id = map.as_ref_id().unwrap();
+        assert_eq!(
+            vm.map_get_value(id, Value::float(-0.0)).unwrap(),
+            Some(Value::int(1))
+        );
+        assert_eq!(
+            vm.map_get_value(id, Value::float(f64::NAN)).unwrap(),
+            Some(Value::int(2))
+        );
+    }
+
+    #[test]
+    fn duplicate_keys_in_literals_keep_last_value_and_position() {
+        assert_eq!(eval_repr("{:a 1 :b 2 :a 3}"), "{:a 3 :b 2}");
+        assert_eq!(eval_ok("(len {:a 1 :b 2 :a 3})"), Value::int(2));
+    }
+
+    #[test]
+    fn map_literals_and_put_follow_the_same_promotion_rule() {
+        let literal = |n: usize| {
+            let mut source = String::from("{");
+            for i in 0..n {
+                source.push_str(&format!("{i} {i} "));
+            }
+            source.push('}');
+            source
+        };
+        let (vm, m) = evaluate(&literal(32));
+        assert!(!map_is_promoted(&vm, m));
+        let (vm, m) = evaluate(&literal(33));
+        assert!(map_is_promoted(&vm, m));
+        assert_eq!(vm.value_len(m).unwrap(), 33);
+    }
+
+    #[test]
+    fn promoted_iteration_keys_and_vals_skip_tombstones_in_order() {
+        let mut vm = Vm::new();
+        let m = vm
+            .eval_str("(let [m {}] (each (fn [i] (put! m i i)) (range 35)) (del! m 10) m)")
+            .unwrap();
+        let entries = vm.map_entries(m.as_ref_id().unwrap()).unwrap();
+        let keys: Vec<i64> = entries
+            .iter()
+            .map(|(key, _)| match key {
+                Value::Int(i) => *i,
+                other => panic!("unexpected key {other:?}"),
+            })
+            .collect();
+        let expected: Vec<i64> = (0..35).filter(|i| *i != 10).collect();
+        assert_eq!(keys, expected);
+
+        let iterator = vm.make_iterator(m).unwrap();
+        assert_eq!(vm.repr(vm.deref_value(iterator).unwrap()), "[0 0]");
+    }
+
+    #[test]
+    fn gep_and_set_ref_work_on_promoted_maps() {
+        let source = "(let [m {}] (each (fn [i] (put! m i i)) (range 35)) \
+                      (set-ref (gep m 7) :seven) \
+                      (list (get m 7) (gep m 100)))";
+        assert_eq!(eval_repr(source), "(:seven nil)");
+    }
+
+    #[test]
+    fn copies_are_rebuilt_from_live_entries() {
+        let mut vm = Vm::new();
+        let copy = vm
+            .eval_str(
+                "(let [m {}] (each (fn [i] (put! m i i)) (range 35)) (del! m 0) (del! m 5) (copy m))",
+            )
+            .unwrap();
+        assert_eq!(vm.value_len(copy).unwrap(), 33);
+        assert_eq!(map_tombstones(&vm, copy), 0);
+
+        let compact = vm
+            .eval_str(
+                "(let [m {}] (each (fn [i] (put! m i i)) (range 33)) (del! m 0) (del! m 5) (deepcopy m))",
+            )
+            .unwrap();
+        assert_eq!(vm.value_len(compact).unwrap(), 31);
+        assert!(!map_is_promoted(&vm, compact));
+        assert_eq!(map_tombstones(&vm, compact), 0);
+    }
+
+    #[test]
+    fn gc_traces_promoted_maps() {
+        let mut vm = Vm::new();
+        let map = vm
+            .eval_str("(let [m {}] (each (fn [i] (put! m (str i) (list i))) (range 64)) m)")
+            .unwrap();
+        vm.push_root(map);
+        vm.gc();
+        assert_eq!(vm.value_len(map).unwrap(), 64);
+        let key = vm.alloc_string("3");
+        assert!(vm
+            .map_get_value(map.as_ref_id().unwrap(), key)
+            .unwrap()
+            .is_some());
+        vm.pop_root();
     }
 }

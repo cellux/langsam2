@@ -126,7 +126,9 @@ impl<'v> Compiler<'v> {
     }
 
     fn func_mut(&mut self) -> &mut FuncState {
-        self.funcs.last_mut().expect("compiler has a function state")
+        self.funcs
+            .last_mut()
+            .expect("compiler has a function state")
     }
 
     // ------------------------------------------------------------------
@@ -480,7 +482,12 @@ impl<'v> Compiler<'v> {
             0 => match op {
                 OpCode::Add => self.load_constant(dst, Value::int(0)),
                 OpCode::Mul => self.load_constant(dst, Value::int(1)),
-                _ => return Err(syntax(format!("{} expects at least one argument", op.name()))),
+                _ => {
+                    return Err(syntax(format!(
+                        "{} expects at least one argument",
+                        op.name()
+                    )))
+                }
             },
             1 => match op {
                 OpCode::Sub => {
@@ -489,7 +496,10 @@ impl<'v> Compiler<'v> {
                 }
                 OpCode::Add | OpCode::Mul => self.compile_expr_into(args[0], dst)?,
                 _ => {
-                    return Err(syntax(format!("{} expects at least two arguments", op.name())));
+                    return Err(syntax(format!(
+                        "{} expects at least two arguments",
+                        op.name()
+                    )));
                 }
             },
             _ => {
@@ -533,7 +543,10 @@ impl<'v> Compiler<'v> {
 
     fn compile_compare(&mut self, dst: u16, op: OpCode, args: &[Value]) -> Result<()> {
         if args.len() != 2 {
-            return Err(syntax(format!("{} expects exactly two arguments", op.name())));
+            return Err(syntax(format!(
+                "{} expects exactly two arguments",
+                op.name()
+            )));
         }
         self.compile_expr_into(args[0], dst)?;
         let mark = self.func().next_register;
@@ -705,7 +718,12 @@ impl<'v> Compiler<'v> {
             let use_default = self.emit_jump(OpCode::JmpIf, check as u8);
             let index_reg = self.reserve()?;
             self.load_constant(index_reg, Value::int(index as i64));
-            self.emit(OpCode::Elem, element as u8, value_reg as u8, index_reg as u8);
+            self.emit(
+                OpCode::Elem,
+                element as u8,
+                value_reg as u8,
+                index_reg as u8,
+            );
             if let Some(flag) = flag {
                 self.emit(OpCode::LoadBool, flag as u8, 1, 0);
             }
@@ -768,7 +786,8 @@ impl<'v> Compiler<'v> {
             _ => return Err(syntax(":keys expects a vector")),
         };
         for item in items {
-            let (name, default) = if let Some(name) = self.vm.symbol_name(item).map(str::to_string) {
+            let (name, default) = if let Some(name) = self.vm.symbol_name(item).map(str::to_string)
+            {
                 (name, None)
             } else if let Some(pair) = self.vm.list_to_vec(item) {
                 if pair.len() != 2 {
@@ -829,8 +848,12 @@ impl<'v> Compiler<'v> {
                     }
                     return self.compile_quasiquote_pattern(items[1], value_reg, failures, targets);
                 }
-                "cons" => return self.compile_cons_pattern(&items[1..], value_reg, failures, targets),
-                "and" => return self.compile_and_pattern(&items[1..], value_reg, failures, targets),
+                "cons" => {
+                    return self.compile_cons_pattern(&items[1..], value_reg, failures, targets)
+                }
+                "and" => {
+                    return self.compile_and_pattern(&items[1..], value_reg, failures, targets)
+                }
                 "or" => return self.compile_or_pattern(&items[1..], value_reg, failures, targets),
                 "pred" => return self.compile_pred_pattern(items, value_reg, failures),
                 "guard" => return self.compile_guard_pattern(items, failures),
@@ -838,7 +861,8 @@ impl<'v> Compiler<'v> {
             }
         }
         if items.len() == 2 {
-            return self.compile_type_head_pattern(items[0], items[1], value_reg, failures, targets);
+            return self
+                .compile_type_head_pattern(items[0], items[1], value_reg, failures, targets);
         }
         Err(syntax("invalid pattern (unsupported list head)"))
     }
@@ -1165,7 +1189,12 @@ impl<'v> Compiler<'v> {
     fn element_register(&mut self, value_reg: u16, index: usize) -> Result<u16> {
         let index_reg = self.constant_register(Value::int(index as i64))?;
         let element = self.reserve()?;
-        self.emit(OpCode::Elem, element as u8, value_reg as u8, index_reg as u8);
+        self.emit(
+            OpCode::Elem,
+            element as u8,
+            value_reg as u8,
+            index_reg as u8,
+        );
         Ok(element)
     }
 
@@ -1630,10 +1659,17 @@ impl<'v> Compiler<'v> {
         // --- catch dispatch ---
         let catch_start = self.func().code.len();
         if !catches.is_empty() {
-            self.push_handler(body_start as u32, body_end as u32, catch_start as u32, payload_reg as u8);
+            self.push_handler(
+                body_start as u32,
+                body_end as u32,
+                catch_start as u32,
+                payload_reg as u8,
+            );
         } else if has_finally {
             let index = self.push_handler(body_start as u32, body_end as u32, 0, payload_reg as u8);
-            self.func_mut().finallys[scope_index].handler_indices.push(index);
+            self.func_mut().finallys[scope_index]
+                .handler_indices
+                .push(index);
         }
 
         for (pattern, handlers) in &catches {
@@ -1657,7 +1693,9 @@ impl<'v> Compiler<'v> {
                     0,
                     payload_reg as u8,
                 );
-                self.func_mut().finallys[scope_index].handler_indices.push(index);
+                self.func_mut().finallys[scope_index]
+                    .handler_indices
+                    .push(index);
                 self.emit(OpCode::LoadI, pending_reg as u8, 0, 0);
                 let jump = self.emit_jump(OpCode::Jmp, 0);
                 self.func_mut().finallys[scope_index].entry_jumps.push(jump);
@@ -1717,11 +1755,13 @@ impl<'v> Compiler<'v> {
         // --- finally block and epilogue ---
         if has_finally {
             let finally_start = self.func().code.len();
-            let entry_jumps = std::mem::take(&mut self.func_mut().finallys[scope_index].entry_jumps);
+            let entry_jumps =
+                std::mem::take(&mut self.func_mut().finallys[scope_index].entry_jumps);
             for jump in entry_jumps {
                 self.patch_jump_to(jump, finally_start);
             }
-            let return_jumps = std::mem::take(&mut self.func_mut().finallys[scope_index].return_jumps);
+            let return_jumps =
+                std::mem::take(&mut self.func_mut().finallys[scope_index].return_jumps);
             for jump in return_jumps {
                 self.patch_jump_to(jump, finally_start);
             }
@@ -1750,7 +1790,9 @@ impl<'v> Compiler<'v> {
             let throw_jump = self.emit_jump(OpCode::JmpIf, tmp as u8);
             self.emit(OpCode::Move, dst as u8, result_reg as u8, 0);
             let end_jump = self.emit_jump(OpCode::Jmp, 0);
-            self.func_mut().finallys[scope_index].end_jumps.push(end_jump);
+            self.func_mut().finallys[scope_index]
+                .end_jumps
+                .push(end_jump);
 
             let return_case = self.func().code.len();
             self.patch_jump_to(return_jump, return_case);
@@ -1852,7 +1894,9 @@ impl<'v> Compiler<'v> {
 
     fn compile_defmacro(&mut self, dst: u16, args: &[Value]) -> Result<()> {
         if args.len() < 2 {
-            return Err(syntax("defmacro expects a name, a parameter vector, and a body"));
+            return Err(syntax(
+                "defmacro expects a name, a parameter vector, and a body",
+            ));
         }
         let name = self.definition_name(args[0])?;
         let mut rest = &args[1..];
@@ -1903,9 +1947,7 @@ impl<'v> Compiler<'v> {
                 }
                 "unquote-splicing" => {
                     if depth == 1 {
-                        return Err(syntax(
-                            "unquote-splicing is only valid inside a sequence",
-                        ));
+                        return Err(syntax("unquote-splicing is only valid inside a sequence"));
                     }
                     return self.build_qq_tagged(dst, "unquote-splicing", inner, depth - 1);
                 }
@@ -1950,13 +1992,7 @@ impl<'v> Compiler<'v> {
         }
     }
 
-    fn build_qq_tagged(
-        &mut self,
-        dst: u16,
-        tag: &str,
-        inner: Value,
-        depth: usize,
-    ) -> Result<()> {
+    fn build_qq_tagged(&mut self, dst: u16, tag: &str, inner: Value, depth: usize) -> Result<()> {
         let symbol = self.vm.alloc_symbol(tag);
         self.load_constant(dst, symbol);
         let mark = self.func().next_register;
@@ -2259,7 +2295,10 @@ impl<'v> Compiler<'v> {
         if let Some(var) = self.vm.resolve_var_in(self.current_ns, name) {
             return Ok(NameRef::Var(var));
         }
-        Err(Error::exception("syntax", format!("unbound symbol: {name}")))
+        Err(Error::exception(
+            "syntax",
+            format!("unbound symbol: {name}"),
+        ))
     }
 
     fn find_local(&self, func: usize, name: &str) -> Option<u16> {

@@ -17,7 +17,10 @@ fn help_lists_options_and_script() {
     assert!(output.status.success());
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("-e"), "help should mention -e:\n{stdout}");
-    assert!(stdout.contains("SCRIPT"), "help should mention SCRIPT:\n{stdout}");
+    assert!(
+        stdout.contains("SCRIPT"),
+        "help should mention SCRIPT:\n{stdout}"
+    );
 }
 
 #[test]
@@ -142,12 +145,18 @@ fn repl_prints_prompt_and_evaluates() {
         stdout.contains("langsam> "),
         "REPL should print a prompt, got: {stdout:?}"
     );
-    assert!(stdout.contains('3'), "REPL should print results, got: {stdout:?}");
+    assert!(
+        stdout.contains('3'),
+        "REPL should print results, got: {stdout:?}"
+    );
 }
 
 #[test]
 fn eval_uncaught_exception_exits_one() {
-    let output = langsam().args(["-e", "(throw 'boom)"]).output().expect("run -e");
+    let output = langsam()
+        .args(["-e", "(throw 'boom)"])
+        .output()
+        .expect("run -e");
     assert_eq!(output.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("boom"), "got: {stderr:?}");
@@ -183,8 +192,14 @@ fn repl_evaluates_multiline_input() {
     let output = child.wait_with_output().expect("wait for repl");
     assert!(output.status.success(), "REPL should exit cleanly on EOF");
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("..."), "REPL should prompt for more input: {stdout:?}");
-    assert!(stdout.contains('3'), "REPL should print results, got: {stdout:?}");
+    assert!(
+        stdout.contains("..."),
+        "REPL should prompt for more input: {stdout:?}"
+    );
+    assert!(
+        stdout.contains('3'),
+        "REPL should print results, got: {stdout:?}"
+    );
 }
 
 #[test]
@@ -207,7 +222,10 @@ fn ns_require_installs_an_alias() {
 #[test]
 fn core_library_is_loaded() {
     let output = langsam()
-        .args(["-e", "(list (and true false) (map (fn [x] (* x 2)) [1 2 3]))"])
+        .args([
+            "-e",
+            "(list (and true false) (map (fn [x] (* x 2)) [1 2 3]))",
+        ])
         .output()
         .expect("run -e");
     assert!(
@@ -215,7 +233,10 @@ fn core_library_is_loaded() {
         "stderr: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "(false (2 4 6))");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        "(false (2 4 6))"
+    );
 }
 
 #[test]

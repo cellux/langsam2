@@ -33,10 +33,33 @@ impl Vm {
 
     pub(crate) fn install_builtin_types(&mut self) {
         const NAMES: &[&str] = &[
-            "Nil", "Boolean", "Int", "UInt", "Float", "Char", "String", "Symbol",
-            "Keyword", "Cons", "Vector", "VectorSlice", "StringSlice", "Map", "Buffer",
-            "Function", "Native", "Reference", "Iterator", "Type", "Protocol", "Method",
-            "Namespace", "Var", "Exception", "Record", "Foreign",
+            "Nil",
+            "Boolean",
+            "Int",
+            "UInt",
+            "Float",
+            "Char",
+            "String",
+            "Symbol",
+            "Keyword",
+            "Cons",
+            "Vector",
+            "VectorSlice",
+            "StringSlice",
+            "Map",
+            "Buffer",
+            "Function",
+            "Native",
+            "Reference",
+            "Iterator",
+            "Type",
+            "Protocol",
+            "Method",
+            "Namespace",
+            "Var",
+            "Exception",
+            "Record",
+            "Foreign",
         ];
         for (id, name) in NAMES.iter().enumerate() {
             let value = self.alloc_type(name, id as u32, None, Vec::new(), true);
@@ -196,7 +219,10 @@ impl Vm {
             "Symbol" => convert_named(self, arg, false),
             "Keyword" => convert_named(self, arg, true),
             "Exception" => Ok(self.alloc_exception(arg)),
-            _ => Err(Error::exception("type", format!("cannot construct a {name}"))),
+            _ => Err(Error::exception(
+                "type",
+                format!("cannot construct a {name}"),
+            )),
         }
     }
 
@@ -247,17 +273,17 @@ fn convert_int(vm: &mut Vm, arg: Value) -> Result<Value> {
         Value::Float(f) => Ok(Value::int(f as i64)),
         Value::Char(c) => Ok(Value::int(c as i64)),
         Value::Bool(b) => Ok(Value::int(b as i64)),
-        Value::Ref(id) => match vm.heap.get(id) {
-            Object::String(text) => text
-                .trim()
-                .parse::<i64>()
-                .map(Value::int)
-                .map_err(|_| Error::exception("cast", format!("cannot convert {text:?} to Int"))),
-            _ => Err(Error::exception(
-                "cast",
-                format!("cannot convert a {} to Int", vm.type_name(arg)),
-            )),
-        },
+        Value::Ref(id) => {
+            match vm.heap.get(id) {
+                Object::String(text) => text.trim().parse::<i64>().map(Value::int).map_err(|_| {
+                    Error::exception("cast", format!("cannot convert {text:?} to Int"))
+                }),
+                _ => Err(Error::exception(
+                    "cast",
+                    format!("cannot convert a {} to Int", vm.type_name(arg)),
+                )),
+            }
+        }
         _ => Err(Error::exception(
             "cast",
             format!("cannot convert a {} to Int", vm.type_name(arg)),
@@ -272,17 +298,17 @@ fn convert_uint(vm: &mut Vm, arg: Value) -> Result<Value> {
         Value::Float(f) if f >= 0.0 => Ok(Value::uint(f as u64)),
         Value::Char(c) => Ok(Value::uint(c as u64)),
         Value::Bool(b) => Ok(Value::uint(b as u64)),
-        Value::Ref(id) => match vm.heap.get(id) {
-            Object::String(text) => text
-                .trim()
-                .parse::<u64>()
-                .map(Value::uint)
-                .map_err(|_| Error::exception("cast", format!("cannot convert {text:?} to UInt"))),
-            _ => Err(Error::exception(
-                "cast",
-                format!("cannot convert a {} to UInt", vm.type_name(arg)),
-            )),
-        },
+        Value::Ref(id) => {
+            match vm.heap.get(id) {
+                Object::String(text) => text.trim().parse::<u64>().map(Value::uint).map_err(|_| {
+                    Error::exception("cast", format!("cannot convert {text:?} to UInt"))
+                }),
+                _ => Err(Error::exception(
+                    "cast",
+                    format!("cannot convert a {} to UInt", vm.type_name(arg)),
+                )),
+            }
+        }
         _ => Err(Error::exception(
             "cast",
             format!("cannot convert a {} to UInt", vm.type_name(arg)),
@@ -296,9 +322,11 @@ fn convert_float(vm: &mut Vm, arg: Value) -> Result<Value> {
         Value::Int(i) => Ok(Value::float(i as f64)),
         Value::UInt(u) => Ok(Value::float(u as f64)),
         Value::Ref(id) => match vm.heap.get(id) {
-            Object::String(text) => text.trim().parse::<f64>().map(Value::float).map_err(|_| {
-                Error::exception("cast", format!("cannot convert {text:?} to Float"))
-            }),
+            Object::String(text) => {
+                text.trim().parse::<f64>().map(Value::float).map_err(|_| {
+                    Error::exception("cast", format!("cannot convert {text:?} to Float"))
+                })
+            }
             _ => Err(Error::exception(
                 "cast",
                 format!("cannot convert a {} to Float", vm.type_name(arg)),
@@ -414,9 +442,9 @@ pub(crate) fn resolve_type_value(vm: &Vm, value: Value) -> Result<ObjId> {
         Value::Ref(id) => match vm.heap.get(id) {
             Object::Type { .. } => Ok(id),
             Object::Symbol(name) => {
-                let var = vm.resolve_var(name).ok_or_else(|| {
-                    Error::exception("type", format!("unbound type: {name}"))
-                })?;
+                let var = vm
+                    .resolve_var(name)
+                    .ok_or_else(|| Error::exception("type", format!("unbound type: {name}")))?;
                 match vm.var_value(var) {
                     Value::Ref(id) if matches!(vm.heap.get(id), Object::Type { .. }) => Ok(id),
                     _ => Err(Error::exception("type", format!("not a type: {name}"))),
@@ -496,7 +524,12 @@ pub(crate) fn native_deftype(vm: &mut Vm, args: &[Value]) -> Result<Value> {
         Value::Ref(id) => vm
             .vector_items(id)
             .ok_or_else(|| Error::exception("syntax", "deftype fields must be a vector"))?,
-        _ => return Err(Error::exception("syntax", "deftype fields must be a vector")),
+        _ => {
+            return Err(Error::exception(
+                "syntax",
+                "deftype fields must be a vector",
+            ))
+        }
     };
     let mut own_fields = Vec::with_capacity(fields.len());
     for field in fields {
@@ -580,7 +613,9 @@ mod tests {
     #[test]
     fn inheritance_appends_fields() {
         assert_eq!(
-            eval_repr("(do (deftype Point [x y]) (deftype Point3 Point [z]) (Point3 {:x 1 :y 2 :z 3}))"),
+            eval_repr(
+                "(do (deftype Point [x y]) (deftype Point3 Point [z]) (Point3 {:x 1 :y 2 :z 3}))"
+            ),
             "#<Point3 :x 1 :y 2 :z 3>"
         );
         assert_eq!(
@@ -597,14 +632,9 @@ mod tests {
                 .kind(),
             "type"
         );
+        assert_eq!(eval("(do (deftype Bad [x x]))").unwrap_err().kind(), "type");
         assert_eq!(
-            eval("(do (deftype Bad [x x]))").unwrap_err().kind(),
-            "type"
-        );
-        assert_eq!(
-            eval("(do (deftype Bad Int [x]))")
-                .unwrap_err()
-                .kind(),
+            eval("(do (deftype Bad Int [x]))").unwrap_err().kind(),
             "type"
         );
     }
@@ -639,7 +669,8 @@ mod tests {
 
     #[test]
     fn user_types_dispatch_through_protocols() {
-        let source = "(do (deftype P [x]) (extend-type P Showable (repr [self] \"P!\")) (repr (P {:x 1})))";
+        let source =
+            "(do (deftype P [x]) (extend-type P Showable (repr [self] \"P!\")) (repr (P {:x 1})))";
         assert_eq!(eval_repr(source), "\"P!\"");
         let source = "(do (deftype P [x]) (extend-type P Sized (len [self] 99)) (len (P {:x 1})))";
         assert_eq!(eval_repr(source), "99");

@@ -40,5 +40,8 @@ fn golden_bind_patterns() {
         );
         checked += 1;
     }
-    assert!(checked >= 6, "expected several bind fixtures, found {checked}");
+    assert!(
+        checked >= 6,
+        "expected several bind fixtures, found {checked}"
+    );
 }

@@ -10,9 +10,6 @@ pub const CORE: &str = include_str!("core.l");
 /// Additional embedded modules as `(name, source)` (D10). `core.l` requires
 /// and refers the P14 facilities so they are available unqualified.
 pub const MODULES: &[(&str, &str)] = &[
-    (
-        "langsam.multimethod",
-        include_str!("modules/multimethod.l"),
-    ),
+    ("langsam.multimethod", include_str!("modules/multimethod.l")),
     ("langsam.schema", include_str!("modules/schema.l")),
 ];

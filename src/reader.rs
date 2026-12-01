@@ -337,9 +337,7 @@ impl<'v, 's> Reader<'v, 's> {
     }
 
     fn read_escape(&mut self, out: &mut String) -> Result<()> {
-        let escape = self
-            .next_byte()
-            .ok_or(Error::Incomplete)?;
+        let escape = self.next_byte().ok_or(Error::Incomplete)?;
         match escape {
             b'a' => out.push('\u{7}'),
             b'b' => out.push('\u{8}'),
@@ -351,12 +349,8 @@ impl<'v, 's> Reader<'v, 's> {
             b'"' => out.push('"'),
             b'\\' => out.push('\\'),
             b'x' => {
-                let hi = self
-                    .next_byte()
-                    .ok_or(Error::Incomplete)?;
-                let lo = self
-                    .next_byte()
-                    .ok_or(Error::Incomplete)?;
+                let hi = self.next_byte().ok_or(Error::Incomplete)?;
+                let lo = self.next_byte().ok_or(Error::Incomplete)?;
                 let hi = hex_digit(hi)
                     .ok_or_else(|| read_error("invalid hexadecimal character escape"))?;
                 let lo = hex_digit(lo)
@@ -384,8 +378,9 @@ impl<'v, 's> Reader<'v, 's> {
                 }
                 let code = u32::from_str_radix(hex, 16)
                     .map_err(|_| read_error("invalid unicode escape"))?;
-                let ch = char::from_u32(code)
-                    .ok_or_else(|| read_error(format!("invalid unicode scalar value: {code:#x}")))?;
+                let ch = char::from_u32(code).ok_or_else(|| {
+                    read_error(format!("invalid unicode scalar value: {code:#x}"))
+                })?;
                 out.push(ch);
             }
             other => {
@@ -417,11 +412,11 @@ impl<'v, 's> Reader<'v, 's> {
             if hex.is_empty() {
                 return Err(read_error("empty unicode character literal"));
             }
-            let code = u32::from_str_radix(hex, 16)
-                .map_err(|_| read_error(format!("invalid unicode character literal: #\\u{{{hex}}}")))?;
-            let ch = char::from_u32(code).ok_or_else(|| {
-                read_error(format!("invalid unicode scalar value: {code:#x}"))
+            let code = u32::from_str_radix(hex, 16).map_err(|_| {
+                read_error(format!("invalid unicode character literal: #\\u{{{hex}}}"))
             })?;
+            let ch = char::from_u32(code)
+                .ok_or_else(|| read_error(format!("invalid unicode scalar value: {code:#x}")))?;
             return Ok(Value::char(ch));
         }
 
@@ -528,17 +523,7 @@ fn is_delimiter(byte: u8) -> bool {
     byte <= 0x20
         || matches!(
             byte,
-            b'(' | b')'
-                | b'['
-                | b']'
-                | b'{'
-                | b'}'
-                | b'"'
-                | b';'
-                | b'\''
-                | b'`'
-                | b','
-                | b'@'
+            b'(' | b')' | b'[' | b']' | b'{' | b'}' | b'"' | b';' | b'\'' | b'`' | b',' | b'@'
         )
 }
 
@@ -592,7 +577,14 @@ fn parse_number(token: &str) -> Result<Value> {
         return Err(invalid_number(token));
     }
 
-    for (prefix, radix) in [("0x", 16), ("0X", 16), ("0b", 2), ("0B", 2), ("0o", 8), ("0O", 8)] {
+    for (prefix, radix) in [
+        ("0x", 16),
+        ("0X", 16),
+        ("0b", 2),
+        ("0B", 2),
+        ("0o", 8),
+        ("0O", 8),
+    ] {
         if let Some(digits) = body.strip_prefix(prefix) {
             if is_uint {
                 return parse_radix_uint(digits, radix, negative, token);
@@ -828,10 +820,7 @@ mod tests {
         context
             .aliases
             .insert("c".to_string(), "collections".to_string());
-        assert_eq!(
-            repr_read_with(&mut vm, "::k", &context),
-            ":app/k"
-        );
+        assert_eq!(repr_read_with(&mut vm, "::k", &context), ":app/k");
         assert_eq!(
             repr_read_with(&mut vm, "::c/iter", &context),
             ":collections/iter"

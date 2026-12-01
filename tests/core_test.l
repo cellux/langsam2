@@ -228,8 +228,12 @@
   (put! s 0 99)
   (assert (= v [99 2 3])))
 
-; Maps preserve insertion order and use linear lookup. Keys must be immutable
-; ("hash-stable"): scalars, strings, symbols, keywords, nil, and lists.
+; Maps preserve insertion order. They stay in a compact, linearly scanned
+; form while they hold at most 32 entries and become hash-indexed on the 33rd
+; distinct key. Promotion is invisible: entry order, `keys`, `vals`, `repr`,
+; and `count`/`len` are the same either way. Keys must be immutable
+; ("hash-stable"): scalars, strings, symbols, keywords, nil, and lists whose
+; contents are themselves hash-stable.
 (assert (= (keys {:b 2 :a 1}) '(:b :a)))
 (assert (= (vals {:b 2 :a 1}) '(2 1)))
 (let [m {:a 1}]
@@ -243,6 +247,52 @@
 (assert (= (:a {:a 1}) 1))             ; as are keywords
 (assert (= ([10 20] 1) 20))            ; and vectors
 (assert (raises? 'key (fn [] {[1] :bad})))  ; a vector is not a valid key
+
+; --- dynamic hash-backed maps ---------------------------------------------
+;
+; A map with 32 entries is still compact; the 33rd distinct key promotes it.
+; Lookups, updates, deletions, and counts behave identically in both forms.
+(let [m {}]
+  (each (fn [i] (put! m i (* i 10))) (range 32))
+  (assert (= (len m) 32)))
+(let [m {}]
+  (each (fn [i] (put! m i (* i 10))) (range 33))
+  (assert (= (len m) 33))
+  (assert (= (get m 0) 0))
+  (assert (= (get m 32) 320)))
+
+; Updating an existing key keeps its original position.
+(let [m {:a 1 :b 2}]
+  (put! m :a 9)
+  (assert (= (keys m) '(:a :b)))
+  (assert (= (repr m) "{:a 9 :b 2}")))
+
+; Deleting then re-inserting appends the key, in both the compact and the
+; promoted form (the promoted form leaves a tombstone rather than shifting).
+(let [m {:a 1 :b 2}]
+  (del! m :a)
+  (put! m :a 3)
+  (assert (= (keys m) '(:b :a))))
+(let [m {}]
+  (each (fn [i] (put! m i i)) (range 35))
+  (del! m 0)
+  (put! m 0 :first)
+  (assert (= (keys m) (concat (range 1 35) (list 0))))
+  (assert (= (len m) 35))
+  (assert (= (get m 0) :first)))
+
+; Lists are valid keys, validated recursively; mutable values nested inside a
+; list key are rejected. Supplying an invalid key to a lookup is not an error;
+; it simply cannot match and is treated as absent.
+(assert (= (get {(list 1 (list 2 3)) :nested} (list 1 (list 2 3))) :nested))
+(assert (raises? 'key (fn [] {(list 1 [2]) :bad})))
+(assert (= (get {:a 1} [1]) nil))
+(assert (= (contains? {:a 1} [1]) false))
+
+; Map equality is order-independent and unaffected by the representation.
+(assert (= {:a 1 :b 2} {:b 2 :a 1}))
+(assert (= (let [m {}] (each (fn [i] (put! m i i)) (range 40)) m)
+           (let [m {}] (each (fn [i] (put! m (- 39 i) (- 39 i))) (range 40)) m)))
 
 ; Buffers are mutable byte storage, built from integer/string bytes.
 (let [b (buffer 1 2 3)]

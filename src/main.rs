@@ -149,7 +149,11 @@ fn run_repl() -> ExitCode {
     let mut buffer = String::new();
 
     loop {
-        let prompt = if buffer.is_empty() { "langsam> " } else { "     ... " };
+        let prompt = if buffer.is_empty() {
+            "langsam> "
+        } else {
+            "     ... "
+        };
         print!("{prompt}");
         if let Err(err) = io::stdout().flush() {
             eprintln!("langsam: {err}");

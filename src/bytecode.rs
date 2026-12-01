@@ -355,7 +355,10 @@ fn write_proto(proto: &FunctionProto, depth: usize, out: &mut String) {
             | OpCode::ToVector => format!("{a} {b}"),
             _ => format!("{a} {b} {c}"),
         };
-        out.push_str(&format!("{indent}  {pc:04}  {:<10} {operands}\n", op.name()));
+        out.push_str(&format!(
+            "{indent}  {pc:04}  {:<10} {operands}\n",
+            op.name()
+        ));
     }
     for handler in &proto.handlers {
         out.push_str(&format!(

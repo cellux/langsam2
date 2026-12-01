@@ -37,5 +37,8 @@ fn golden_types() {
         );
         checked += 1;
     }
-    assert!(checked >= 3, "expected several type fixtures, found {checked}");
+    assert!(
+        checked >= 3,
+        "expected several type fixtures, found {checked}"
+    );
 }

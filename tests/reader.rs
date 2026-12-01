@@ -41,5 +41,8 @@ fn golden_reader_files() {
         );
         checked += 1;
     }
-    assert!(checked >= 4, "expected several reader fixtures, found {checked}");
+    assert!(
+        checked >= 4,
+        "expected several reader fixtures, found {checked}"
+    );
 }

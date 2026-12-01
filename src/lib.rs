@@ -15,10 +15,11 @@ pub use value::{ObjId, Value};
 pub use vm::{Config, Vm};
 
 pub(crate) mod bytecode;
-pub(crate) mod embedded;
 pub(crate) mod compiler;
+pub(crate) mod embedded;
 pub(crate) mod gc;
 pub(crate) mod heap;
+pub(crate) mod map;
 pub(crate) mod namespace;
 pub(crate) mod protocols;
 pub(crate) mod types;

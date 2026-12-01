@@ -11,6 +11,7 @@ use std::rc::Rc;
 
 use crate::bytecode::FunctionProto;
 use crate::error::Result;
+use crate::map::Map;
 use crate::namespace::{Namespace, Var};
 use crate::value::{ObjId, Value};
 use crate::vm::Vm;
@@ -62,8 +63,8 @@ pub enum Object {
         index: usize,
         consumed: bool,
     },
-    /// Placeholder storage; becomes a hash table in P8.
-    Map(Vec<(Value, Value)>),
+    /// A hybrid map: compact below the inline limit, hash-backed afterwards.
+    Map(Map),
     Record {
         descriptor: ObjId,
         fields: Vec<Value>,
@@ -187,7 +188,7 @@ impl Object {
                 }
             }
             Object::Map(entries) => {
-                for (key, value) in entries {
+                for (key, value) in entries.iter_live() {
                     key.trace(visit);
                     value.trace(visit);
                 }
@@ -346,8 +347,7 @@ impl Heap {
             *slot = None;
             #[cfg(debug_assertions)]
             {
-                self.generations[index as usize] =
-                    self.generations[index as usize].wrapping_add(1);
+                self.generations[index as usize] = self.generations[index as usize].wrapping_add(1);
             }
             self.free.push(index);
             self.live -= 1;
@@ -400,10 +400,7 @@ impl Heap {
 
     /// Handles of all interned symbols and keywords (collector roots).
     pub fn interned_ids(&self) -> impl Iterator<Item = ObjId> + '_ {
-        self.symbols
-            .values()
-            .chain(self.keywords.values())
-            .copied()
+        self.symbols.values().chain(self.keywords.values()).copied()
     }
 }
 

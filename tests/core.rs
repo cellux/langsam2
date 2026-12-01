@@ -37,5 +37,8 @@ fn golden_core_library() {
         );
         checked += 1;
     }
-    assert!(checked >= 5, "expected several core fixtures, found {checked}");
+    assert!(
+        checked >= 5,
+        "expected several core fixtures, found {checked}"
+    );
 }
