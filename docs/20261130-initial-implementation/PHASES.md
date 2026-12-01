@@ -637,7 +637,7 @@ scripts through the built binary.
 
 ---
 
-## P14 — Multimethods, hierarchies, schemas, ordered maps
+## P14 — Multimethods, hierarchies, and schemas
 
 **Goal:** Library-level facilities, per `PLAN.md` §8 and §6/§3.
 
@@ -648,7 +648,6 @@ scripts through the built binary.
   caches.
 - Schemas: explicit validation/coercion (Malli/Pydantic-like), separate from
   raw record construction.
-- `OrderedMap` built from core collections.
 
 **Out of scope:** lazy sequences; persistent collections.
 
@@ -666,8 +665,6 @@ scripts through the built binary.
 3. Redefining a method invalidates the multimethod cache.
 4. Schema validation reports the field and reason; coercion applies documented
    rules.
-5. `OrderedMap` preserves insertion order and interoperates with core
-   operations.
 
 **Verification:** `cargo test`; golden scripts.
 
@@ -735,7 +732,7 @@ end-to-end test of the entire surface.
   parameter patterns; the pattern language; macros and quasiquote; protocols;
   type descriptors and records; exceptions and `finally`; `eval` and `gc`;
   namespaces and modules; the core library; and the P14 facilities
-  (multimethods, hierarchies, schemas, `OrderedMap`).
+  (multimethods, hierarchies, and schemas).
 - A test harness that runs the file and fails if any `assert` fails.
 
 **Out of scope:** new language features; Schnell (see P15, rejected).

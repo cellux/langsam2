@@ -1,5 +1,5 @@
 //! Golden tests for the P14 library facilities: multimethods, hierarchies,
-//! schemas, and `OrderedMap`.
+//! and schemas.
 
 use std::fs;
 use std::path::PathBuf;
@@ -38,7 +38,10 @@ fn golden_p14_facilities() {
         );
         checked += 1;
     }
-    assert!(checked >= 5, "expected several p14 fixtures, found {checked}");
+    assert!(
+        checked >= 5,
+        "expected several p14 fixtures, found {checked}"
+    );
 }
 
 fn eval_repr(vm: &mut Vm, source: &str) -> String {
@@ -127,16 +130,4 @@ fn schema_coercion_rules() {
                (valid? [:enum :a :b] :c))",
     );
     assert_eq!(value, "(42 [1 2] {:age 7} true false)");
-}
-
-#[test]
-fn ordered_map_preserves_insertion_order() {
-    let mut vm = Vm::new();
-    let value = eval_repr(
-        &mut vm,
-        "(def om (ordered-map :z 1 :a 2 :m 3)) \
-         (put! om :z 9) \
-         (list (keys om) (vals om) (get om :z) (len om))",
-    );
-    assert_eq!(value, "((:z :a :m) (9 2 3) 9 3)");
 }

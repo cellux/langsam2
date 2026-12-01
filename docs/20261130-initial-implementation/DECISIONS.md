@@ -514,7 +514,7 @@ C). `swap!`/`inc!`/`dec!` are **macros** over `set!`/`deref`. `throw`, `eval`,
 - Collections: `count map filter reduce for range each some every concat
   reverse sort keys vals`.
 - Facilities: `defprotocol extend-type defrecord deftype defmulti defmethod`,
-  `derive isa?` (hierarchy), schemas, `OrderedMap`.
+  `derive isa?` (hierarchy), and schemas.
 
 The frozen list, with signatures and docstrings, goes in `CORE.md` before the
 relevant phases. `PLAN.md` §3 governs what is excluded (PEG, XML, assembler,
@@ -943,7 +943,7 @@ runtime.
 **Core library.** `src/core.l` is registered as `langsam.core` and loaded into
 the pre-existing core namespace at VM startup (`Vm::with_config` calls
 `load_core` after the natives). Its contents follow D6's core-library list;
-P14 adds the library modules for multimethods/hierarchies/schemas/`OrderedMap`.
+P14 adds the library modules for multimethods/hierarchies and schemas.
 
 **Reader incompleteness.** An unterminated form is reported as a distinct
 `Error::Incomplete` so the REPL can buffer more input instead of treating it as
@@ -1263,15 +1263,14 @@ required before P7).
 
 ---
 
-## P14. Multimethods, hierarchies, schemas, ordered maps — clarifications
+## P14. Multimethods, hierarchies, and schemas — clarifications
 
 **Status:** accepted (implementation notes; `PLAN.md` §8/§6, D8/D9).
 
 1. **Library modules.** The P14 facilities live in embedded Langsam modules —
-   `src/modules/multimethod.l` (`langsam.multimethod`), `src/modules/schema.l`
-   (`langsam.schema`), and `src/modules/ordered_map.l`
-   (`langsam.ordered-map`). `src/core.l` requires and refers their public names,
-   so they are available unqualified.
+   `src/modules/multimethod.l` (`langsam.multimethod`) and
+   `src/modules/schema.l` (`langsam.schema`). `src/core.l` requires and refers
+   their public names, so they are available unqualified.
 2. **`isa?` split.** The native type check is registered as `type-isa?`; `isa?`
    is the library function (2-arity delegates to `type-isa?`, 3-arity adds
    hierarchy derivation). The native `isa?` binding was removed and the core
@@ -1294,13 +1293,8 @@ required before P7).
    `[:enum v ...]` schemas. Failures raise kind `schema` with a location and
    reason. Coercion: `Type/new` for descriptors, ordered attempts for `:or`,
    recursive for containers, validation-only for `:enum`.
-7. **`OrderedMap`.** The core `Map` already preserves insertion order (P8), so
-   `OrderedMap` is a nominal record wrapping a core map, implementing
-   `Indexable`/`Sized`/`Iterable`/`Showable` so core operations interoperate.
-   Record field access still works because a known field takes precedence over
-   the `Indexable` fallback.
-8. **Libraries vs. natives (handoff).** Multimethods, hierarchies, schemas, and
-   `OrderedMap` are library modules. The only new natives are `type-isa?` (the
+7. **Libraries vs. natives (handoff).** Multimethods, hierarchies, and schemas
+   are library modules. The only new natives are `type-isa?` (the
    renamed type check) and, from P13, `eq`/`cmp`/`nreverse`/`read-string`/
    `symbol`/`keyword`/`require`/`in-ns`/`alias`/`refer`.
 

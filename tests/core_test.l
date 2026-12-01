@@ -66,9 +66,9 @@
 (assert (= "tab\there" "tab\there"))
 (assert (= "\u{263A}" "☺"))
 
-; Symbols are interned identifiers, read verbatim. Langsam has no `a/b` or
-; `a.b` member sugar, so `x.y` is simply the symbol named "x.y".
+; Symbols are interned identifiers, read verbatim.
 (assert (= 'foo 'foo))
+(assert (= 'ns/foo 'ns/foo))
 (assert (= 'x.y 'x.y))
 
 ; Keywords are interned and self-evaluating.
@@ -501,7 +501,7 @@
 (assert (= (:x (+ (Vec2 {:x 1 :y 2}) (Vec2 {:x 3 :y 4}))) 4))
 
 ; `Indexable`, `Sized`, `Iterable`, `Iterator`, and `Sliceable` cover the
-; collection operations (`OrderedMap` below implements several of them).
+; collection operations.
 (deftype Slice [items])
 (extend-type Slice Sliceable
   (slice [self start end]
@@ -652,20 +652,20 @@
 ; `ns` switches namespace and installs `:as` aliases, `:refer`red names, and
 ; `:rename`d refers for the forms that follow.
 (ns core-test-ns
-  (:require [langsam.ordered-map :as om :refer [ordered-map]]))
-(assert (= (keys (ordered-map :a 1 :b 2)) '(:a :b)))
-(assert (= (keys (om/ordered-map :x 1)) '(:x)))
+  (:require [langsam.schema :as schema :refer [valid?]]))
+(assert (= (schema/validate Int 1) 1))
+(assert (= (valid? Int 1) true))
 
 (ns core-test-rename
-  (:require [langsam.ordered-map :rename {ordered-map omake}]))
-(assert (= (keys (omake :a 1)) '(:a)))
+  (:require [langsam.schema :rename {validate check-valid}]))
+(assert (= (check-valid Int 2) 2))
 
 ; `alias` and `refer` are the programmatic equivalents.
 (in-ns 'core-test-alias)
-(alias 'om 'langsam.ordered-map)
-(refer 'langsam.ordered-map 'ordered-map)
-(assert (= (keys (om/ordered-map :x 1)) '(:x)))
-(assert (= (keys (ordered-map :y 2)) '(:y)))
+(alias 'schema 'langsam.schema)
+(refer 'langsam.schema 'validate)
+(assert (= (schema/valid? Int 1) true))
+(assert (= (validate Int 2) 2))
 
 ; `in-ns` switches back at runtime; the next top-level form compiles in `user`.
 (in-ns 'user)
@@ -770,11 +770,11 @@
 (assert (= (:a (Pair {:a 1 :b 2})) 1))
 
 ; ---------------------------------------------------------------------------
-; 16. Multimethods, hierarchies, schemas, and OrderedMap
+; 16. Multimethods, hierarchies, and schemas
 ; ---------------------------------------------------------------------------
 ;
-; These are library modules (`langsam.multimethod`, `langsam.schema`,
-; `langsam.ordered-map`) referred into core.
+; These are library modules (`langsam.multimethod`, `langsam.schema`) referred
+; into core.
 
 ; Hierarchies relate arbitrary dispatch values; `isa?` also understands type
 ; descriptors and identity.
@@ -840,17 +840,6 @@
 (assert (= (try (validate [:map [:age Int]] {:age "old"}) false
                 (catch e (ex-message e)))
            "at age: expected Int, got String"))
-
-; OrderedMap is a nominal insertion-ordered map that interoperates with the
-; core operations.
-(def om (ordered-map :c 3 :a 1 :b 2))
-(put! om :d 4)
-(del! om :a)
-(assert (= (keys om) '(:c :b :d)))
-(assert (= (vals om) '(3 2 4)))
-(assert (= (get om :c) 3))
-(assert (= (len om) 3))
-(assert (= (ordered-map? om) true))
 
 ; ---------------------------------------------------------------------------
 ; Done

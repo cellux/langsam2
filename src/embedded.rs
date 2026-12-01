@@ -15,8 +15,4 @@ pub const MODULES: &[(&str, &str)] = &[
         include_str!("modules/multimethod.l"),
     ),
     ("langsam.schema", include_str!("modules/schema.l")),
-    (
-        "langsam.ordered-map",
-        include_str!("modules/ordered_map.l"),
-    ),
 ];

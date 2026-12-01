@@ -277,5 +277,3 @@
                   add-method prefer-method])
 (require 'langsam.schema
          :refer '[validate valid? coerce])
-(require 'langsam.ordered-map
-         :refer '[OrderedMap ordered-map ordered-map?])

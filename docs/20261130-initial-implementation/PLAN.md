@@ -101,7 +101,7 @@ Strings have Unicode-codepoint semantics while being stored internally as UTF-8.
 
 `Buffer` invocation accepts either a non-negative size, producing zero-filled storage, or an iterable of byte values, producing copied storage. Buffers support `get`, `put!`, `len`, `slice`, and iteration. Buffer representations are diagnostic-only; binary serialization is a library concern.
 
-Vectors and maps are separate types. Vectors are dense arrays with O(1) integer indexing. Maps are hash tables with unspecified iteration order. Map keys must be recursively hash-stable: scalars, strings, symbols, keywords, and immutable composites whose contents are themselves hash-stable are allowed. Mutable vectors, maps, buffers, and records are unhashable. `OrderedMap` is a library type built from core collections.
+Vectors and maps are separate types. Vectors are dense arrays with O(1) integer indexing. Maps preserve insertion order and use linear lookup. Map keys must be recursively hash-stable: scalars, strings, symbols, keywords, and immutable composites whose contents are themselves hash-stable are allowed. Mutable vectors, maps, buffers, and records are unhashable.
 
 Mutable collections use explicit operations such as `put!` and `del!`. Lists are immutable; mutation is provided by vectors, maps, buffers, records, and Vars.
 

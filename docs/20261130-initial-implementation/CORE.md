@@ -174,15 +174,6 @@ rules — a type descriptor converts through `Type/new`, `:or` tries alternative
 in order, `:vector`/`:map` coerce their elements/fields, and `:enum` only
 validates.
 
-## OrderedMap (P14)
-
-The core `Map` is already insertion-ordered (a P8 divergence from `PLAN.md`
-§5), so `OrderedMap` is a nominal record wrapping a core map. It interoperates
-with `get`, `contains?`, `put!`, `del!`, `len`, `iter`, `keys`, and `vals`
-through the `Indexable`, `Sized`, and `Iterable` protocols, and preserves
-insertion order: `(ordered-map :c 3 :a 1)`, `(ordered-map existing-map)`,
-`(ordered-map? x)`.
-
 ## Compiler intrinsics (P5)
 
 These are currently recognized by name in operator position and compile to
@@ -469,7 +460,7 @@ Invoking a descriptor takes exactly one argument and delegates to `Type/new`:
 
 ## Deferred
 
-- multimethods/hierarchies/schemas/`OrderedMap` done in P14 (library modules);
+- multimethods/hierarchies/schemas done in P14 (library modules);
 - a hash index for maps (P8 maps are insertion-ordered with linear lookup);
 - lazy sequences and higher-level sequence functions beyond the core library;
 - `_` as a wildcard (currently an ordinary symbol);
