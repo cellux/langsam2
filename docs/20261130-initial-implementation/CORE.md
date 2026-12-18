@@ -282,8 +282,9 @@ bindings.
 `(quasiquote t)` (reader: `` `t ``) builds `t` at run time:
 
 - `(unquote e)` (`,e`) evaluates `e`;
-- `(unquote-splicing e)` (`,@e`) splices the elements of sequence `e` into the
-  enclosing list, tuple, or vector;
+- `(unquote-splicing e)` (`,@e`) splices the elements of any iterable `e`
+  (see the Iterable list under collections) into the enclosing list, tuple, or
+  vector; a non-iterable raises `type`;
 - nested `(quasiquote ...)` increases the depth and preserves inner `unquote`s
   as data;
 - lists (including dotted pairs), tuples, vectors, structs, and maps are built
@@ -305,7 +306,7 @@ bindings.
 | `(deepcopy value)` | Recursive copy; raises `copy` on a cyclic structure. |
 | `(gep coll key)` | A mutable `Reference` into a map entry or vector slot, or `nil` when missing. |
 | `(apply f args)` | Call `f` with the elements of the list/vector `args`. |
-| `(reverse coll)` | A list of the elements of `coll` reversed (lists are immutable in v2). |
+| `(reverse coll)` | A list of the elements of any iterable `coll` reversed (lists are immutable in v2). |
 | `(eq a b)` | Identity/equivalence equality (immediates by value, heap values by handle, NaN-equal floats). |
 | `(cmp a b)` | `-1`/`0`/`1` via the `Comparable` protocol, string order, or numeric order. |
 | `(read-string s)` | Read exactly one form from a string, rejecting trailing input. |
@@ -464,8 +465,8 @@ Invoking a descriptor takes exactly one argument and delegates to `Type/new`:
   instance;
 - built-in scalars convert explicitly — `(Int 3.9)` → `3`, `(Float 3)` → `3.0`,
   `(String x)`, `(Char 97)` → `#\a`, `(Boolean x)`;
-- `(Vector seq)`/`(Tuple seq)` build a mutable/immutable sequence from a
-  list/vector, `(Map assoc)`/`(Struct assoc)` build a mutable map/immutable
+- `(Vector seq)`/`(Tuple seq)` build a mutable/immutable sequence from any
+  iterable, `(Map assoc)`/`(Struct assoc)` build a mutable map/immutable
   struct from a map-like value, `(Buffer x)` from a string/vector of bytes,
   `(Symbol x)`/`(Keyword x)` from a name;
 - unsupported conversions raise `cast` or `type`.

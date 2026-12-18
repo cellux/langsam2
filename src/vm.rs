@@ -786,6 +786,49 @@ impl Vm {
         }
     }
 
+    /// The elements of any built-in iterable, in iteration order, or `None`
+    /// when `value` cannot be iterated. This is the iterable counterpart of
+    /// [`Self::sequence_items`]: it additionally covers strings (as `Char`s),
+    /// buffers (as `Int`s), string/vector slices, and maps/structs (as
+    /// `[key value]` tuples).
+    pub(crate) fn iterable_items(&mut self, value: Value) -> Option<Vec<Value>> {
+        match value {
+            Value::Nil => Some(Vec::new()),
+            Value::Ref(id) => match self.heap.get(id) {
+                Object::Vector(items) | Object::Tuple(items) => Some(items.clone()),
+                Object::VectorSlice { base, start, end } => match self.heap.get(*base) {
+                    Object::Vector(items) => Some(items[*start..*end].to_vec()),
+                    _ => Some(Vec::new()),
+                },
+                Object::Cons { .. } => self.list_to_vec(value),
+                Object::Map(map) | Object::Struct(map) => {
+                    let entries = map.live_entries();
+                    let mut items = Vec::with_capacity(entries.len());
+                    for (key, entry) in entries {
+                        items.push(self.alloc_tuple(vec![key, entry]));
+                    }
+                    Some(items)
+                }
+                Object::Buffer(bytes) => {
+                    Some(bytes.iter().map(|byte| Value::int(*byte as i64)).collect())
+                }
+                Object::String(text) => Some(text.chars().map(Value::char).collect()),
+                Object::StringSlice { base, start, end } => match self.heap.get(*base) {
+                    Object::String(text) => Some(
+                        text.chars()
+                            .skip(*start)
+                            .take(*end - *start)
+                            .map(Value::char)
+                            .collect(),
+                    ),
+                    _ => Some(Vec::new()),
+                },
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     // ------------------------------------------------------------------
     // Collections (P8)
     // ------------------------------------------------------------------
@@ -1774,51 +1817,17 @@ impl Vm {
 
     /// Build a snapshot iterator over a collection, or `nil` when empty.
     fn make_iterator(&mut self, collection: Value) -> Result<Value> {
-        let items = match collection {
-            Value::Nil => Vec::new(),
-            Value::Ref(id) => match self.heap.get(id) {
-                Object::Vector(items) => items.clone(),
-                Object::Tuple(items) => items.clone(),
-                Object::VectorSlice { base, start, end } => match self.heap.get(*base) {
-                    Object::Vector(items) => items[*start..*end].to_vec(),
-                    _ => Vec::new(),
-                },
-                Object::Cons { .. } => self
-                    .list_to_vec(collection)
-                    .ok_or_else(|| Error::exception("iter", "cannot iterate an improper list"))?,
-                Object::Map(map) | Object::Struct(map) => {
-                    let entries = map.live_entries();
-                    let mut items = Vec::with_capacity(entries.len());
-                    for (key, value) in entries {
-                        items.push(self.alloc_tuple(vec![key, value]));
-                    }
-                    items
+        let items = self.iterable_items(collection).ok_or_else(|| {
+            if let Value::Ref(id) = collection {
+                if matches!(self.heap.get(id), Object::Cons { .. }) {
+                    return Error::exception("iter", "cannot iterate an improper list");
                 }
-                Object::Buffer(bytes) => bytes.iter().map(|b| Value::int(*b as i64)).collect(),
-                Object::String(text) => text.chars().map(Value::char).collect(),
-                Object::StringSlice { base, start, end } => match self.heap.get(*base) {
-                    Object::String(text) => text
-                        .chars()
-                        .skip(*start)
-                        .take(*end - *start)
-                        .map(Value::char)
-                        .collect(),
-                    _ => Vec::new(),
-                },
-                other => {
-                    return Err(Error::exception(
-                        "iter",
-                        format!("cannot iterate a {}", other.kind()),
-                    ))
-                }
-            },
-            other => {
-                return Err(Error::exception(
-                    "iter",
-                    format!("cannot iterate a {}", self.type_name(other)),
-                ))
             }
-        };
+            Error::exception(
+                "iter",
+                format!("cannot iterate a {}", self.type_name(collection)),
+            )
+        })?;
         if items.is_empty() {
             Ok(Value::NIL)
         } else {
@@ -3169,7 +3178,7 @@ impl Vm {
                 OpCode::Append => {
                     let sequence = self.stack[base + b];
                     let tail = self.stack[base + c];
-                    let items = self.sequence_items(sequence).ok_or_else(|| {
+                    let items = self.iterable_items(sequence).ok_or_else(|| {
                         Error::exception(
                             "type",
                             format!("cannot append a {}", self.type_name(sequence)),
@@ -3183,7 +3192,7 @@ impl Vm {
                 }
                 OpCode::ToVector => {
                     let value = self.stack[base + b];
-                    let items = self.sequence_items(value).ok_or_else(|| {
+                    let items = self.iterable_items(value).ok_or_else(|| {
                         Error::exception(
                             "type",
                             format!("cannot convert a {} to a vector", self.type_name(value)),
@@ -3194,7 +3203,7 @@ impl Vm {
                 }
                 OpCode::ToTuple => {
                     let value = self.stack[base + b];
-                    let items = self.sequence_items(value).ok_or_else(|| {
+                    let items = self.iterable_items(value).ok_or_else(|| {
                         Error::exception(
                             "type",
                             format!("cannot convert a {} to a tuple", self.type_name(value)),
@@ -4599,7 +4608,7 @@ fn native_reverse(vm: &mut Vm, args: &[Value]) -> Result<Value> {
     if args.len() != 1 {
         return Err(arity_error(1, args.len()));
     }
-    let items = vm.sequence_items(args[0]).ok_or_else(|| {
+    let items = vm.iterable_items(args[0]).ok_or_else(|| {
         Error::exception(
             "reverse",
             format!("cannot reverse a {}", vm.type_name(args[0])),
@@ -5335,6 +5344,29 @@ mod tests {
     fn quasiquote_vectors_and_maps() {
         assert_eq!(eval_repr("`[a ,(+ 1 2) ,@(quote (3 4))]"), "[a 3 3 4]");
         assert_eq!(eval_repr("`{:a ,(+ 1 1)}"), "{:a 2}");
+    }
+
+    #[test]
+    fn splicing_and_materialisation_accept_any_iterable() {
+        // `,@` drains any built-in iterable, not just sequences.
+        assert_eq!(eval_repr("`(1 ,@\"ab\")"), "(1 #\\a #\\b)");
+        assert_eq!(eval_repr("`(1 ,@(buffer 1 2))"), "(1 1 2)");
+        assert_eq!(eval_repr("`(1 ,@(slice @[1 2 3] 0 2))"), "(1 1 2)");
+        assert_eq!(eval_repr("`(1 ,@{:a 1})"), "(1 [:a 1])");
+        assert_eq!(eval_repr("`(1 ,@@{:a 1})"), "(1 [:a 1])");
+
+        // The same elements back `reverse` and the Vector/Tuple conversions.
+        assert_eq!(eval_repr("(reverse \"ab\")"), "(#\\b #\\a)");
+        assert_eq!(eval_repr("(reverse @{:a 1})"), "([:a 1])");
+        assert_eq!(eval_repr("(Vector \"ab\")"), "@[#\\a #\\b]");
+        assert_eq!(eval_repr("(Tuple \"ab\")"), "[#\\a #\\b]");
+
+        // Non-iterables keep their operation-specific error kinds.
+        assert_eq!(eval("`(1 ,@5)").unwrap_err().kind(), "type");
+        assert_eq!(eval("(reverse 5)").unwrap_err().kind(), "reverse");
+        assert_eq!(eval("(Vector 5)").unwrap_err().kind(), "type");
+        // Improper lists are still rejected by `iter` with its own message.
+        assert_eq!(eval("(iter (cons 1 2))").unwrap_err().kind(), "iter");
     }
 
     #[test]

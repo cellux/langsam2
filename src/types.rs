@@ -209,7 +209,7 @@ impl Vm {
             "Char" => convert_char(self, arg),
             "Boolean" => Ok(Value::bool(truthy(arg))),
             "Vector" => {
-                let items = self.sequence_items(arg).ok_or_else(|| {
+                let items = self.iterable_items(arg).ok_or_else(|| {
                     Error::exception(
                         "type",
                         format!("cannot convert a {} to a Vector", self.type_name(arg)),
@@ -218,7 +218,7 @@ impl Vm {
                 Ok(self.alloc_vector(items))
             }
             "Tuple" => {
-                let items = self.sequence_items(arg).ok_or_else(|| {
+                let items = self.iterable_items(arg).ok_or_else(|| {
                     Error::exception(
                         "type",
                         format!("cannot convert a {} to a Tuple", self.type_name(arg)),
