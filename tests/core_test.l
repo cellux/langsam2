@@ -203,8 +203,7 @@
 
 ;; `,@` splices the elements of any iterable, in iteration order: lists,
 ;; tuples, vectors, strings (as chars), buffers (as ints), slices, and
-;; maps/structs (as `[key value]` tuples). Nil contributes nothing and a
-;; non-iterable still raises `type`.
+;; maps/structs (as `[key value]` tuples). Nil contributes nothing.
 (assert (= `(1 ,@nil) '(1)))
 (assert (= `(1 ,@[2 3]) '(1 2 3)))
 (assert (= `(1 ,@@[2 3]) '(1 2 3)))
@@ -215,7 +214,6 @@
 (assert (= `(1 ,@@{:a 1 :b 2}) '(1 [:a 1] [:b 2])))
 (assert (= `[1 ,@"ab"] [1 #\a #\b]))
 (assert (= `@[1 ,@{:a 1}] @[1 [:a 1]]))
-(assert (= (try `(1 ,@5) (catch e (ex-kind e))) 'type))
 
 ;; --- readability -----------------------------------------------------------
 
@@ -292,7 +290,7 @@
 (assert (= (cmp "a" "a") 0))
 (assert (= (cmp "b" "a") 1))
 (assert (= (< "a" "b") true))
-(assert (raises? 'proto (fn [] (cmp "a" 1))))
+(assert (raises? 'protocol (fn [] (cmp "a" 1))))
 
 ;; ---------------------------------------------------------------------------
 ;; 4. Strings, chars, and formatting

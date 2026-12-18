@@ -192,7 +192,7 @@ specialized opcodes; they become core natives/protocols in later phases.
 
 Arithmetic follows D4: `Int`/`UInt` wrap, mixed numeric types promote to
 `Float`, `Int`/`UInt` mixing raises `cast`, and division/modulo by zero raises
-`div`/`mod`. Non-numeric operands reach the `proto` fallback (P9).
+`div`/`mod`. Non-numeric operands reach the `protocol` fallback (P9).
 
 ## Patterns (P6/P11)
 

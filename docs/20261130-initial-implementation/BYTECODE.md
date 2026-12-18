@@ -182,8 +182,9 @@ rethrow sites call it again.
 - division or modulo by zero raises `div`/`mod`.
 
 When either operand is not numeric, the VM invokes the **protocol fallback**
-hook. In P4 this hook is a stub that raises a `proto` exception; real protocol
-dispatch arrives in P9.
+hook. In P4 this hook was a stub that raised a `proto` exception; P9 implements
+real protocol dispatch, and the fallback now raises `protocol` (the P4 `proto`
+kind was an abbreviation of it).
 
 `EQ` compares values with identity/equivalence (`eq`): immediates by value, heap
 values by handle. Strings are compared by content; structural equality for

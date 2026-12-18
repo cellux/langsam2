@@ -151,6 +151,9 @@ implementing P4; they are additive clarifications.
    taken by the specialized arithmetic/comparison opcodes for non-numeric
    operands (a stub raising `proto`). A generic `PROTO` instruction arrives with
    P9.
+   - *Superseded (20261218):* P9 implements real protocol dispatch for these
+     operands; the fallback now raises `protocol`. The `proto` kind was a P4-era
+     abbreviation of it. See `docs/20261218-protocol-error-kind/`.
 5. **Structural `=` is deferred to P8.** `EQ` uses identity/equivalence (`eq`) in
    P4; structural comparison of collections is completed with the collection
    phase.

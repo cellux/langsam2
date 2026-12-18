@@ -3342,15 +3342,17 @@ impl Vm {
                     "mixed Int/UInt arithmetic requires an explicit conversion",
                 ))
             }
-            _ => Err(Error::exception(
-                "proto",
-                format!(
-                    "no protocol implementation for {} on a {} and a {}",
-                    op.name(),
-                    self.type_name(lhs),
-                    self.type_name(rhs)
-                ),
-            )),
+            _ => {
+                let method = arithmetic_method(op).unwrap_or(op.name());
+                Err(Error::exception(
+                    "protocol",
+                    format!(
+                        "no implementation for {method} on a {} and a {}",
+                        self.type_name(lhs),
+                        self.type_name(rhs)
+                    ),
+                ))
+            }
         }
     }
 
@@ -3363,7 +3365,7 @@ impl Vm {
             Value::UInt(x) => Ok(Value::uint(x.wrapping_neg())),
             Value::Float(x) => Ok(Value::float(-x)),
             _ => Err(Error::exception(
-                "proto",
+                "protocol",
                 format!("cannot negate a {}", self.type_name(value)),
             )),
         }
@@ -3375,7 +3377,7 @@ impl Vm {
                 Value::Int(i) => i.cmp(&0),
                 _ => {
                     return Err(Error::exception(
-                        "proto",
+                        "protocol",
                         "Comparable/cmp must return an Int",
                     ))
                 }
@@ -3389,7 +3391,7 @@ impl Vm {
             return Ok(ordering_matches(op, ordering));
         }
         Err(Error::exception(
-            "proto",
+            "protocol",
             format!(
                 "cannot compare a {} and a {}",
                 self.type_name(lhs),
@@ -5103,9 +5105,9 @@ mod tests {
     }
 
     #[test]
-    fn proto_fallback_is_reached_for_non_numeric_operands() {
-        let err = eval("(+ \"a\" 1)").expect_err("expected a proto error");
-        assert_eq!(err.kind(), "proto");
+    fn protocol_fallback_is_reached_for_non_numeric_operands() {
+        let err = eval("(+ \"a\" 1)").expect_err("expected a protocol error");
+        assert_eq!(err.kind(), "protocol");
     }
 
     #[test]
