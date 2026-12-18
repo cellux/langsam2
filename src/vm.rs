@@ -579,7 +579,7 @@ impl Vm {
         self.define_native("macroexpand-1", native_macroexpand_1);
         self.define_native("macroexpand", native_macroexpand);
         self.define_native("qualify-symbol", native_qualify_symbol);
-        self.define_native("resolve-symbol", native_resolve_symbol);
+        self.define_native("resolve", native_resolve);
         self.define_native_macro("with-gensyms", native_with_gensyms);
         self.define_native_macro("defn", native_defn);
         self.define_native_macro("defn-", native_defn_private);
@@ -1835,7 +1835,8 @@ impl Vm {
         }
     }
 
-    /// `(deref x)`: iterator element, reference value, or a cons cell's cdr.
+    /// `(deref x)`: iterator element, reference value, a cons cell's cdr, an
+    /// exception payload, or a Var's root value.
     fn deref_value(&mut self, value: Value) -> Result<Value> {
         let Value::Ref(id) = value else {
             return Err(Error::exception(
@@ -1883,6 +1884,13 @@ impl Vm {
                 };
                 Ok(payload)
             }
+            "Var" => {
+                let root = match self.heap.get(id) {
+                    Object::Var(var) => var.root,
+                    _ => unreachable!(),
+                };
+                Ok(root)
+            }
             other => Err(Error::exception("deref", format!("cannot deref a {other}"))),
         }
     }
@@ -1927,50 +1935,41 @@ impl Vm {
         if let Value::Ref(id) = callee {
             match self.heap.get(id) {
                 Object::Keyword { .. } => {
-                    let Some(collection) = args.first() else {
-                        return Err(Error::exception(
-                            "invoke",
-                            "keyword call expects a collection",
-                        ));
-                    };
-                    return self.collection_get(*collection, callee);
+                    if args.len() != 1 {
+                        return Err(arity_error(1, args.len()));
+                    }
+                    return self.collection_get(args[0], callee);
                 }
                 Object::Map(_) => {
-                    let Some(key) = args.first() else {
-                        return Err(Error::exception("invoke", "map call expects a key"));
-                    };
-                    return self.collection_get(callee, *key);
+                    if args.len() != 1 {
+                        return Err(arity_error(1, args.len()));
+                    }
+                    return self.collection_get(callee, args[0]);
                 }
                 Object::Struct(_) => {
-                    let Some(key) = args.first() else {
-                        return Err(Error::exception("invoke", "struct call expects a key"));
-                    };
-                    return self.collection_get(callee, *key);
+                    if args.len() != 1 {
+                        return Err(arity_error(1, args.len()));
+                    }
+                    return self.collection_get(callee, args[0]);
                 }
                 Object::Vector(_) | Object::Tuple(_) | Object::VectorSlice { .. } => {
-                    let Some(key) = args.first() else {
-                        return Err(Error::exception("invoke", "vector call expects an index"));
-                    };
-                    return self.collection_get(callee, *key);
+                    if args.len() != 1 {
+                        return Err(arity_error(1, args.len()));
+                    }
+                    return self.collection_get(callee, args[0]);
                 }
                 Object::Method { protocol, name } => {
                     let protocol = *protocol;
                     let name = name.to_string();
-                    let Some(receiver) = args.first().copied() else {
-                        return Err(Error::exception(
-                            "invoke",
-                            "protocol method expects a receiver",
-                        ));
-                    };
+                    if args.is_empty() {
+                        return Err(arity_error_min(1, args.len()));
+                    }
                     let method = self.alloc_symbol(&name);
-                    return self.dispatch_method(protocol, method, receiver, &args[1..]);
+                    return self.dispatch_method(protocol, method, args[0], &args[1..]);
                 }
                 Object::Type { .. } => {
                     if args.len() != 1 {
-                        return Err(Error::exception(
-                            "type",
-                            "type invocation expects exactly one argument",
-                        ));
+                        return Err(arity_error(1, args.len()));
                     }
                     return self.type_new(id, args[0]);
                 }
@@ -3527,25 +3526,28 @@ fn native_gensym(vm: &mut Vm, args: &[Value]) -> Result<Value> {
 }
 
 fn native_macroexpand_1(vm: &mut Vm, args: &[Value]) -> Result<Value> {
-    let form = *args
-        .first()
-        .ok_or_else(|| Error::exception("syntax", "macroexpand-1 expects a form"))?;
+    if args.is_empty() || args.len() > 2 {
+        return Err(arity_error_range(1, 2, args.len()));
+    }
+    let form = args[0];
     let namespace = macro_namespace(vm, args.get(1))?;
     vm.macroexpand_1(namespace, form)
 }
 
 fn native_macroexpand(vm: &mut Vm, args: &[Value]) -> Result<Value> {
-    let form = *args
-        .first()
-        .ok_or_else(|| Error::exception("syntax", "macroexpand expects a form"))?;
+    if args.is_empty() || args.len() > 2 {
+        return Err(arity_error_range(1, 2, args.len()));
+    }
+    let form = args[0];
     let namespace = macro_namespace(vm, args.get(1))?;
     vm.macroexpand(namespace, form)
 }
 
 fn native_qualify_symbol(vm: &mut Vm, args: &[Value]) -> Result<Value> {
-    let value = *args
-        .first()
-        .ok_or_else(|| Error::exception("syntax", "qualify-symbol expects a symbol"))?;
+    if args.len() != 1 {
+        return Err(arity_error(1, args.len()));
+    }
+    let value = args[0];
     let (symbol_namespace, name) = vm
         .symbol_parts(value)
         .ok_or_else(|| Error::exception("type", "qualify-symbol expects a symbol"))?;
@@ -3560,13 +3562,13 @@ fn native_qualify_symbol(vm: &mut Vm, args: &[Value]) -> Result<Value> {
     }
 }
 
-fn native_resolve_symbol(vm: &mut Vm, args: &[Value]) -> Result<Value> {
-    let value = *args
-        .first()
-        .ok_or_else(|| Error::exception("syntax", "resolve-symbol expects a symbol"))?;
+fn native_resolve(vm: &mut Vm, args: &[Value]) -> Result<Value> {
+    if args.len() != 1 {
+        return Err(arity_error(1, args.len()));
+    }
     let (symbol_namespace, name) = vm
-        .symbol_parts(value)
-        .ok_or_else(|| Error::exception("type", "resolve-symbol expects a symbol"))?;
+        .symbol_parts(args[0])
+        .ok_or_else(|| Error::exception("type", "resolve expects a symbol"))?;
     let symbol_namespace = symbol_namespace.map(str::to_string);
     Ok(
         match vm.resolve_parts(vm.current_namespace, symbol_namespace.as_deref(), name) {
@@ -3577,9 +3579,10 @@ fn native_resolve_symbol(vm: &mut Vm, args: &[Value]) -> Result<Value> {
 }
 
 fn native_with_gensyms(vm: &mut Vm, args: &[Value]) -> Result<Value> {
-    let bindings = *args
-        .first()
-        .ok_or_else(|| Error::exception("syntax", "with-gensyms expects a binding vector"))?;
+    if args.is_empty() {
+        return Err(arity_error_min(1, args.len()));
+    }
+    let bindings = args[0];
     let names = match bindings {
         Value::Nil => Vec::new(),
         Value::Ref(id) => vm
@@ -3633,25 +3636,25 @@ fn native_declare(vm: &mut Vm, args: &[Value]) -> Result<Value> {
 
 /// `(def- name value)`: like `def`, but marks the Var private.
 fn native_def_private(vm: &mut Vm, args: &[Value]) -> Result<Value> {
-    let name_value = *args
-        .first()
-        .ok_or_else(|| Error::exception("syntax", "def- expects a name"))?;
+    if args.len() != 2 {
+        return Err(arity_error(2, args.len()));
+    }
+    let name_value = args[0];
     let name = vm
         .unqualified_symbol_name(name_value)
         .map(str::to_string)
         .ok_or_else(|| Error::exception("syntax", "def- name must be an unqualified symbol"))?;
-    let value = *args
-        .get(1)
-        .ok_or_else(|| Error::exception("syntax", "def- expects a value"))?;
+    let value = args[1];
     let var = vm.ensure_var(vm.current_namespace, &name);
     vm.set_var_metadata(var, None, true);
     Ok(build_call(vm, "def", &[name_value, value]))
 }
 
 fn define_fn_macro(vm: &mut Vm, args: &[Value], private: bool) -> Result<Value> {
-    let name_value = *args
-        .first()
-        .ok_or_else(|| Error::exception("syntax", "defn expects a name"))?;
+    if args.len() < 2 {
+        return Err(arity_error_min(2, args.len()));
+    }
+    let name_value = args[0];
     let name = vm
         .unqualified_symbol_name(name_value)
         .map(str::to_string)
@@ -3773,10 +3776,7 @@ fn native_len(vm: &mut Vm, args: &[Value]) -> Result<Value> {
 
 fn native_slice(vm: &mut Vm, args: &[Value]) -> Result<Value> {
     if args.len() < 2 || args.len() > 3 {
-        return Err(Error::exception(
-            "slice",
-            "slice expects a collection, a start, and an optional end",
-        ));
+        return Err(arity_error_range(2, 3, args.len()));
     }
     let start = match args[1] {
         Value::Int(i) => i,
@@ -3808,9 +3808,10 @@ fn native_deepcopy(vm: &mut Vm, args: &[Value]) -> Result<Value> {
 }
 
 fn native_apply(vm: &mut Vm, args: &[Value]) -> Result<Value> {
-    let Some(callee) = args.first().copied() else {
-        return Err(Error::exception("apply", "apply expects a function"));
-    };
+    if args.is_empty() {
+        return Err(arity_error_min(1, args.len()));
+    }
+    let callee = args[0];
     let mut call_args = Vec::new();
     for arg in &args[1..] {
         match arg {
@@ -4008,20 +4009,17 @@ fn native_keyword_parts(vm: &mut Vm, args: &[Value]) -> Result<Value> {
 
 /// `(throw x)`: raise `x` (unwrapping an existing exception).
 fn native_throw(vm: &mut Vm, args: &[Value]) -> Result<Value> {
-    let Some(&payload) = args.first() else {
-        return Err(Error::exception("syntax", "throw expects a payload"));
-    };
-    let payload = vm.unwrap_exception(payload);
+    if args.len() != 1 {
+        return Err(arity_error(1, args.len()));
+    }
+    let payload = vm.unwrap_exception(args[0]);
     Err(Error::Thrown(payload))
 }
 
 /// `(raise kind fmt & args)`: throw `(cons kind (format fmt args...))`.
 fn native_raise(vm: &mut Vm, args: &[Value]) -> Result<Value> {
     if args.len() < 2 {
-        return Err(Error::exception(
-            "syntax",
-            "raise expects a kind and a format",
-        ));
+        return Err(arity_error_min(2, args.len()));
     }
     let kind = args[0];
     let message = native_format(vm, &args[1..])?;
@@ -4068,9 +4066,10 @@ fn native_ex_message(vm: &mut Vm, args: &[Value]) -> Result<Value> {
 
 /// `(assert condition)`: a macro that raises kind `assert` when falsey.
 fn native_assert(vm: &mut Vm, args: &[Value]) -> Result<Value> {
-    let Some(&condition) = args.first() else {
-        return Err(Error::exception("syntax", "assert expects a condition"));
-    };
+    if args.is_empty() || args.len() > 2 {
+        return Err(arity_error_range(1, 2, args.len()));
+    }
+    let condition = args[0];
     let message = match args.get(1) {
         Some(&message) => message,
         None => {
@@ -4181,10 +4180,10 @@ fn native_keyword(vm: &mut Vm, args: &[Value]) -> Result<Value> {
 
 /// `(read-string source)`: read exactly one form, rejecting trailing input.
 fn native_read_string(vm: &mut Vm, args: &[Value]) -> Result<Value> {
-    let Some(&source) = args.first() else {
+    if args.len() != 1 {
         return Err(arity_error(1, args.len()));
-    };
-    let text = match source {
+    }
+    let text = match args[0] {
         Value::Ref(id) => match vm.heap.get(id) {
             Object::String(text) => text.to_string(),
             _ => return Err(Error::exception("read", "read-string expects a string")),
@@ -4285,10 +4284,10 @@ fn refer_name(
 
 /// `(require name options...)`.
 fn native_require(vm: &mut Vm, args: &[Value]) -> Result<Value> {
-    let Some(&name_value) = args.first() else {
-        return Err(Error::exception("syntax", "require expects a module name"));
-    };
-    let name = name_string(vm, name_value)
+    if args.is_empty() {
+        return Err(arity_error_min(1, args.len()));
+    }
+    let name = name_string(vm, args[0])
         .ok_or_else(|| Error::exception("require", "module name must be a symbol"))?;
     let target = vm.require(&name)?;
     let current = vm.current_namespace();
@@ -4298,10 +4297,10 @@ fn native_require(vm: &mut Vm, args: &[Value]) -> Result<Value> {
 
 /// `(in-ns name)`: create/switch the current namespace.
 fn native_in_ns(vm: &mut Vm, args: &[Value]) -> Result<Value> {
-    let Some(&name_value) = args.first() else {
-        return Err(Error::exception("syntax", "in-ns expects a namespace name"));
-    };
-    let name = name_string(vm, name_value)
+    if args.len() != 1 {
+        return Err(arity_error(1, args.len()));
+    }
+    let name = name_string(vm, args[0])
         .ok_or_else(|| Error::exception("syntax", "in-ns expects a symbol"))?;
     let namespace = vm.ensure_namespace(&name);
     vm.set_current_namespace(namespace);
@@ -4323,10 +4322,10 @@ fn native_alias(vm: &mut Vm, args: &[Value]) -> Result<Value> {
 
 /// `(refer target name...)`: refer Vars into the current namespace.
 fn native_refer(vm: &mut Vm, args: &[Value]) -> Result<Value> {
-    let Some(&target_value) = args.first() else {
-        return Err(Error::exception("syntax", "refer expects a namespace"));
-    };
-    let target = vm.namespace_from_value(target_value)?;
+    if args.is_empty() {
+        return Err(arity_error_min(1, args.len()));
+    }
+    let target = vm.namespace_from_value(args[0])?;
     let current = vm.current_namespace();
     for &name_value in &args[1..] {
         let name = name_string(vm, name_value)
@@ -4338,9 +4337,10 @@ fn native_refer(vm: &mut Vm, args: &[Value]) -> Result<Value> {
 
 /// `(eval form)` / `(eval form namespace)`.
 fn native_eval(vm: &mut Vm, args: &[Value]) -> Result<Value> {
-    let Some(&form) = args.first() else {
-        return Err(Error::exception("syntax", "eval expects a form"));
-    };
+    if args.is_empty() || args.len() > 2 {
+        return Err(arity_error_range(1, 2, args.len()));
+    }
+    let form = args[0];
     let namespace = match args.get(1) {
         None => vm.current_namespace(),
         Some(&value) => vm.namespace_from_value(value)?,
@@ -4349,12 +4349,10 @@ fn native_eval(vm: &mut Vm, args: &[Value]) -> Result<Value> {
 }
 
 fn native_format(vm: &mut Vm, args: &[Value]) -> Result<Value> {
-    let Some(template) = args.first().copied() else {
-        return Err(Error::exception(
-            "format",
-            "format expects a template string",
-        ));
-    };
+    if args.is_empty() {
+        return Err(arity_error_min(1, args.len()));
+    }
+    let template = args[0];
     let template = match template {
         Value::Ref(id) => match vm.heap.get(id) {
             Object::String(text) => text.to_string(),
@@ -4423,10 +4421,7 @@ fn build_step_function(vm: &mut Vm, op: &str, delta: i64) -> Value {
 
 fn native_swap(vm: &mut Vm, args: &[Value]) -> Result<Value> {
     if args.len() < 2 {
-        return Err(Error::exception(
-            "syntax",
-            "swap! expects a target and a function",
-        ));
+        return Err(arity_error_min(2, args.len()));
     }
     let place = args[0];
     let function = args[1];
@@ -4444,7 +4439,7 @@ fn native_swap(vm: &mut Vm, args: &[Value]) -> Result<Value> {
 
 fn native_inc(vm: &mut Vm, args: &[Value]) -> Result<Value> {
     if args.len() != 1 {
-        return Err(Error::exception("syntax", "inc! expects one target"));
+        return Err(arity_error(1, args.len()));
     }
     let function = build_step_function(vm, "+", 1);
     Ok(build_call(vm, "swap!", &[args[0], function]))
@@ -4452,7 +4447,7 @@ fn native_inc(vm: &mut Vm, args: &[Value]) -> Result<Value> {
 
 fn native_dec(vm: &mut Vm, args: &[Value]) -> Result<Value> {
     if args.len() != 1 {
-        return Err(Error::exception("syntax", "dec! expects one target"));
+        return Err(arity_error(1, args.len()));
     }
     let function = build_step_function(vm, "-", 1);
     Ok(build_call(vm, "swap!", &[args[0], function]))
@@ -4664,10 +4659,10 @@ fn build_do(vm: &mut Vm, body: &[Value]) -> Value {
     build_list(vm, &items)
 }
 
-fn binding_vector(args: &[Value], name: &str) -> Result<Value> {
+fn binding_vector(args: &[Value], _name: &str) -> Result<Value> {
     args.first()
         .copied()
-        .ok_or_else(|| Error::exception("syntax", format!("{name} expects a binding vector")))
+        .ok_or_else(|| arity_error_min(1, args.len()))
 }
 
 fn native_when_let(vm: &mut Vm, args: &[Value]) -> Result<Value> {
@@ -4702,7 +4697,10 @@ fn native_while_match(vm: &mut Vm, args: &[Value]) -> Result<Value> {
 
 /// Build a `cond`-style chain of `form` clauses (`[bindings] result ... else`).
 fn cond_chain(vm: &mut Vm, form: &str, clauses: &[Value]) -> Result<Value> {
-    if clauses.is_empty() || clauses.len() % 2 == 0 {
+    if clauses.is_empty() {
+        return Err(arity_error_min(1, clauses.len()));
+    }
+    if clauses.len() % 2 == 0 {
         return Err(Error::exception(
             "syntax",
             format!("{form} chain needs [bindings] result pairs and a final else form"),
@@ -4731,6 +4729,22 @@ pub(crate) fn arity_error(expected: usize, actual: usize) -> Error {
     Error::exception(
         "arity",
         format!("expected {expected} arguments, got {actual}"),
+    )
+}
+
+/// An `arity` error for a call needing at least `min` arguments.
+pub(crate) fn arity_error_min(min: usize, actual: usize) -> Error {
+    Error::exception(
+        "arity",
+        format!("expected at least {min} arguments, got {actual}"),
+    )
+}
+
+/// An `arity` error for a call needing between `min` and `max` arguments.
+pub(crate) fn arity_error_range(min: usize, max: usize, actual: usize) -> Error {
+    Error::exception(
+        "arity",
+        format!("expected {min} to {max} arguments, got {actual}"),
     )
 }
 
@@ -5105,6 +5119,66 @@ mod tests {
     }
 
     #[test]
+    fn wrong_arity_raises_arity() {
+        for source in [
+            "(macroexpand-1)",
+            "(macroexpand-1 'a 'b 'c)",
+            "(macroexpand)",
+            "(macroexpand 'a 'b 'c)",
+            "(with-gensyms)",
+            "(def-)",
+            "(def- x 1 2)",
+            "(defn)",
+            "(defn f)",
+            "(apply)",
+            "(slice)",
+            "(slice @[1])",
+            "(slice @[1] 0 1 2)",
+            "(throw)",
+            "(throw 1 2)",
+            "(raise 'x)",
+            "(assert)",
+            "(assert true \"ok\" :extra)",
+            "(read-string)",
+            "(read-string \"1\" \"2\")",
+            "(require)",
+            "(in-ns)",
+            "(in-ns 'a 'b)",
+            "(refer)",
+            "(eval)",
+            "(eval 'a 'user 'x)",
+            "(format)",
+            "(swap!)",
+            "(swap! r)",
+            "(inc!)",
+            "(inc! a b)",
+            "(dec!)",
+            "(when-let)",
+            "(while-let)",
+            "(when-match)",
+            "(while-match)",
+            "(cond-let)",
+            "(cond-match)",
+            "(defprotocol)",
+            "(extend-type A B)",
+            "(deftype A)",
+            "(deftype A B C D)",
+            // Built-in callables take a fixed number of arguments.
+            "(:k)",
+            "({:a 1})",
+            "(@[1 2])",
+            "([1 2])",
+            "({:a 1} :a :b)",
+            "(@[1 2] 0 1)",
+            "(Vector)",
+            "(Vector @[1] @[2])",
+            "(do (defprotocol ArityP (arity-m [x])) (arity-m))",
+        ] {
+            assert_eq!(eval(source).unwrap_err().kind(), "arity", "{source}");
+        }
+    }
+
+    #[test]
     fn protocol_fallback_is_reached_for_non_numeric_operands() {
         let err = eval("(+ \"a\" 1)").expect_err("expected a protocol error");
         assert_eq!(err.kind(), "protocol");
@@ -5462,11 +5536,33 @@ mod tests {
     #[test]
     fn symbol_qualification_helpers() {
         assert_eq!(eval_repr("(qualify-symbol 'gensym)"), "langsam.core/gensym");
-        assert_ne!(eval_ok("(resolve-symbol 'gensym)"), Value::NIL);
+        assert_ne!(eval_ok("(resolve 'gensym)"), Value::NIL);
+        assert_eq!(eval_ok("(resolve 'definitely-not-bound)"), Value::NIL);
+        // `deref` reads the root value of a resolved Var.
         assert_eq!(
-            eval_ok("(resolve-symbol 'definitely-not-bound)"),
-            Value::NIL
+            eval_repr("(do (def resolved-var 41) (deref (resolve 'resolved-var)))"),
+            "41"
         );
+        assert_eq!(eval_repr("((deref (resolve 'car)) '(1 2))"), "1");
+        // A Var holding `nil` derefs to `nil`; an unresolved name derefs to nil's
+        // own `deref` error because `resolve` returned nil.
+        assert_eq!(
+            eval_repr("(do (def nil-var nil) (deref (resolve 'nil-var)))"),
+            "nil"
+        );
+        assert_eq!(
+            eval("(deref (resolve 'definitely-not-bound))")
+                .unwrap_err()
+                .kind(),
+            "deref"
+        );
+        // Wrong arity is an `arity` error; a non-symbol is a `type` error.
+        assert_eq!(eval("(resolve)").unwrap_err().kind(), "arity");
+        assert_eq!(eval("(resolve 'a 'b)").unwrap_err().kind(), "arity");
+        assert_eq!(eval("(resolve \"x\")").unwrap_err().kind(), "type");
+        assert_eq!(eval("(qualify-symbol)").unwrap_err().kind(), "arity");
+        assert_eq!(eval("(qualify-symbol 'a 'b)").unwrap_err().kind(), "arity");
+        assert_eq!(eval("(qualify-symbol 1)").unwrap_err().kind(), "type");
     }
 
     // ------------------------------------------------------------------
@@ -6153,8 +6249,8 @@ mod tests {
             "arity"
         );
         // The old generic accessors no longer exist.
-        assert_eq!(eval_ok("(resolve-symbol 'name)"), Value::NIL);
-        assert_eq!(eval_ok("(resolve-symbol 'namespace)"), Value::NIL);
+        assert_eq!(eval_ok("(resolve 'name)"), Value::NIL);
+        assert_eq!(eval_ok("(resolve 'namespace)"), Value::NIL);
     }
 
     #[test]

@@ -9,7 +9,7 @@
 use crate::error::{Error, Result};
 use crate::heap::Object;
 use crate::value::{ObjId, Value};
-use crate::vm::{arity_error, truthy, Vm};
+use crate::vm::{arity_error, arity_error_range, truthy, Vm};
 
 impl Vm {
     pub(crate) fn alloc_type(
@@ -558,10 +558,7 @@ pub(crate) fn native_type_name(vm: &mut Vm, args: &[Value]) -> Result<Value> {
 pub(crate) fn native_deftype(vm: &mut Vm, args: &[Value]) -> Result<Value> {
     // (deftype Name [fields...]) or (deftype Name Parent [fields...])
     if args.len() < 2 || args.len() > 3 {
-        return Err(Error::exception(
-            "syntax",
-            "deftype expects a name, an optional parent, and a field vector",
-        ));
+        return Err(arity_error_range(2, 3, args.len()));
     }
     let name = vm
         .unqualified_symbol_name(args[0])

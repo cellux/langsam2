@@ -267,7 +267,7 @@ same compilation unit can use it.
 | `(macroexpand-1 form)` / `(macroexpand form)` | Expand one step / fully, using the current namespace. |
 | `(macroexpand-1 form ns)` | As above with an explicit namespace. |
 | `(qualify-symbol sym)` | Fully-qualified symbol (`ns/name`) for the Var `sym` resolves to, else `sym`. |
-| `(resolve-symbol sym)` | The Var `sym` resolves to, or `nil`. |
+| `(resolve sym)` | The Var `sym` resolves to in the current namespace, or `nil`. |
 
 Expansion order: the compiler checks a list head for a macro **before**
 special-form dispatch, recursively compiling the expansion until the head is no
@@ -363,7 +363,9 @@ Iterable: `nil`, lists, tuples, vectors, vector slices, structs and maps
 (yielding immutable `[key value]` tuples), buffers (byte `Int`s), and strings
 (codepoints as `Char`s). Calling
 `deref`/`next` on a consumed iterator raises (`deref`/`next`). `deref` also
-accepts a `Reference` (its value) or a `Cons` cell (its cdr).
+accepts a `Reference` (its value), a `Cons` cell (its cdr), an `Exception` (its
+payload), or a `Var` (its root value); `Var::new` defaults the root to `nil`, so
+a declared-but-unset Var derefs to `nil`.
 
 ### Invokable values
 

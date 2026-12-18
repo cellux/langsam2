@@ -9,7 +9,7 @@
 use crate::error::{Error, Result};
 use crate::heap::Object;
 use crate::value::{ObjId, Value};
-use crate::vm::{arity_error, build_call, build_list, Vm};
+use crate::vm::{arity_error, arity_error_min, build_call, build_list, Vm};
 
 impl Vm {
     pub(crate) fn alloc_protocol(&mut self, name: &str, methods: Vec<Box<str>>) -> Value {
@@ -208,9 +208,10 @@ pub(crate) fn resolve_protocol_value(vm: &Vm, value: Value) -> Result<ObjId> {
 }
 
 pub(crate) fn native_defprotocol(vm: &mut Vm, args: &[Value]) -> Result<Value> {
-    let Some(name_value) = args.first().copied() else {
-        return Err(Error::exception("syntax", "defprotocol expects a name"));
-    };
+    if args.is_empty() {
+        return Err(arity_error_min(1, args.len()));
+    }
+    let name_value = args[0];
     let name = vm
         .unqualified_symbol_name(name_value)
         .map(str::to_string)
@@ -287,10 +288,7 @@ pub(crate) fn native_defprotocol(vm: &mut Vm, args: &[Value]) -> Result<Value> {
 
 pub(crate) fn native_extend_type(vm: &mut Vm, args: &[Value]) -> Result<Value> {
     if args.len() < 3 {
-        return Err(Error::exception(
-            "syntax",
-            "extend-type expects a type, a protocol, and method clauses",
-        ));
+        return Err(arity_error_min(3, args.len()));
     }
     let type_expr = args[0];
     let protocol_expr = args[1];
