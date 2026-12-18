@@ -400,6 +400,11 @@ Must be consistent with `=`. `Float` canonicalizes NaN and `-0.0`. `Int`,
   `.` are ordinary symbol characters. `namespace/name` is a namespace-qualified
   symbol resolved at compile time (D7); `foo.bar` member syntax is deferred
   (`PLAN.md` §4). No reader-level sugar is applied.
+  - *Superseded (20261218):* symbols now store separate namespace and
+    local-name components parsed by the shared qualification grammar. `/` is a
+    valid unqualified name, `ns//` qualifies `/`, and `/foo`, `foo/`, `//`, and
+    `a/b/c` are `read` errors. See
+    `docs/20261218-namespaced-symbols-and-keywords/`.
   - *Superseded text (retained for the record):* an earlier draft said "a single
     `/` or `.` separator is allowed: `a/b` ⇒ `(a 'b)`, `a.b` ⇒ `(cons a 'b)`;
     multiple/mixed separators or an empty right side ⇒ `read` error". That was
@@ -470,6 +475,9 @@ P3. They are additive clarifications, not supersessions.
    namespace-qualified symbol, `a/b/c` is a plain symbol (protocol-method
    qualification, D7), and `foo.bar` is a plain symbol because member syntax is
    deferred. There is no `(cons a 'b)` member-call evaluation rule in v2.
+   *Superseded (20261218):* `a/b/c` is now a `read` error; the
+   `namespace/protocol/method` three-component form is deferred, not
+   implemented (see the 20261218 milestone).
 
 ---
 
@@ -557,6 +565,9 @@ listed there.
    find the `Var`.
 3. Protocol-qualified `ns/protocol/method`: resolve the protocol method
    (`PLAN.md` §4).
+   - *Superseded (20261218):* the three-component protocol-qualified form is
+     not implemented; protocol dispatch remains explicit. Symbols now carry
+     structured components and `a/b/c` is a `read` error.
 4. `refers` entry.
 5. `Var` defined in the current namespace.
 6. Core/builtin name (core namespace `Var`).

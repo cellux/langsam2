@@ -39,7 +39,7 @@ impl Vm {
             ("Iterable", &["iter"]),
             ("Iterator", &["deref", "next"]),
             ("Invokable", &["invoke"]),
-            ("Showable", &["repr", "str", "name"]),
+            ("Showable", &["repr", "str"]),
             ("Sliceable", &["slice"]),
         ];
         for (name, methods) in PROTOCOLS {
@@ -95,7 +95,7 @@ impl Vm {
             return Some(*value);
         }
         let name = match self.heap.get(method) {
-            Object::Symbol(name) => &**name,
+            Object::Symbol { name, .. } => name.as_str(),
             _ => return None,
         };
         if let Some(methods) = self.extensions.get(&(protocol, type_id)) {
@@ -125,7 +125,7 @@ impl Vm {
                 _ => "<protocol>".to_string(),
             };
             let method_name = match self.heap.get(method_id) {
-                Object::Symbol(name) => name.to_string(),
+                Object::Symbol { name, .. } => name.to_string(),
                 _ => "<method>".to_string(),
             };
             return Err(Error::exception(
@@ -189,7 +189,7 @@ pub(crate) fn resolve_protocol_value(vm: &Vm, value: Value) -> Result<ObjId> {
     match value {
         Value::Ref(id) => match vm.heap.get(id) {
             Object::Protocol { .. } => Ok(id),
-            Object::Symbol(name) => {
+            Object::Symbol { name, .. } => {
                 let var = vm.resolve_var(name).ok_or_else(|| {
                     Error::exception("protocol", format!("unbound protocol: {name}"))
                 })?;
@@ -212,9 +212,11 @@ pub(crate) fn native_defprotocol(vm: &mut Vm, args: &[Value]) -> Result<Value> {
         return Err(Error::exception("syntax", "defprotocol expects a name"));
     };
     let name = vm
-        .symbol_name(name_value)
+        .unqualified_symbol_name(name_value)
         .map(str::to_string)
-        .ok_or_else(|| Error::exception("syntax", "defprotocol name must be a symbol"))?;
+        .ok_or_else(|| {
+            Error::exception("syntax", "defprotocol name must be an unqualified symbol")
+        })?;
     let mut method_names: Vec<String> = Vec::new();
     let mut defaults: Vec<(String, Value)> = Vec::new();
     for clause in &args[1..] {
@@ -228,9 +230,14 @@ pub(crate) fn native_defprotocol(vm: &mut Vm, args: &[Value]) -> Result<Value> {
             ));
         }
         let method_name = vm
-            .symbol_name(items[0])
+            .unqualified_symbol_name(items[0])
             .map(str::to_string)
-            .ok_or_else(|| Error::exception("syntax", "protocol method name must be a symbol"))?;
+            .ok_or_else(|| {
+                Error::exception(
+                    "syntax",
+                    "protocol method name must be an unqualified symbol",
+                )
+            })?;
         method_names.push(method_name.clone());
         if items.len() > 2 {
             let mut fn_items = Vec::with_capacity(items.len());
@@ -320,9 +327,9 @@ pub(crate) fn native_extend_star(vm: &mut Vm, args: &[Value]) -> Result<Value> {
     let type_id = crate::types::resolve_type_value(vm, args[0])?;
     let protocol = resolve_protocol_value(vm, args[1])?;
     let method_name = vm
-        .symbol_name(args[2])
+        .unqualified_symbol_name(args[2])
         .map(str::to_string)
-        .ok_or_else(|| Error::exception("syntax", "method name must be a symbol"))?;
+        .ok_or_else(|| Error::exception("syntax", "method name must be an unqualified symbol"))?;
     vm.register_extension(protocol, type_id, &method_name, args[3]);
     Ok(Value::NIL)
 }
@@ -335,7 +342,7 @@ pub(crate) fn native_register_default(vm: &mut Vm, args: &[Value]) -> Result<Val
     let Value::Ref(method) = args[1] else {
         return Err(Error::exception("syntax", "method name must be a symbol"));
     };
-    if !matches!(vm.heap.get(method), Object::Symbol(_)) {
+    if !matches!(vm.heap.get(method), Object::Symbol { .. }) {
         return Err(Error::exception("syntax", "method name must be a symbol"));
     }
     vm.register_default(protocol, method, args[2]);

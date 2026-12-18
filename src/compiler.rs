@@ -292,8 +292,10 @@ impl<'v> Compiler<'v> {
                 Ok(())
             }
             Value::Ref(id) => {
-                if let Some(name) = self.vm.symbol_name(form).map(str::to_string) {
-                    return self.compile_symbol(&name, dst);
+                if let Some((namespace, name)) = self.vm.symbol_parts(form) {
+                    let namespace = namespace.map(str::to_string);
+                    let name = name.to_string();
+                    return self.compile_symbol(namespace.as_deref(), &name, dst);
                 }
                 if let Some(items) = self.vm.list_to_vec(form) {
                     return self.compile_list(dst, &items, tail);
@@ -321,8 +323,8 @@ impl<'v> Compiler<'v> {
         }
     }
 
-    fn compile_symbol(&mut self, name: &str, dst: u16) -> Result<()> {
-        match self.resolve_name(name)? {
+    fn compile_symbol(&mut self, namespace: Option<&str>, name: &str, dst: u16) -> Result<()> {
+        match self.resolve_name(namespace, name)? {
             NameRef::Local(register) => {
                 self.emit(OpCode::Move, dst as u8, register as u8, 0);
             }
@@ -349,13 +351,20 @@ impl<'v> Compiler<'v> {
         }
         let head = items[0];
         let args = &items[1..];
-        if let Some(name) = self.vm.symbol_name(head).map(str::to_string) {
-            if let Ok(NameRef::Var(var)) = self.resolve_name(&name) {
+        if let Some((namespace, local)) = self.vm.symbol_parts(head) {
+            let namespace = namespace.map(str::to_string);
+            let local = local.to_string();
+            if let Ok(NameRef::Var(var)) = self.resolve_name(namespace.as_deref(), &local) {
                 if self.vm.var_is_macro(var) {
-                    return self.expand_macro(dst, var, &name, args, tail);
+                    return self.expand_macro(dst, var, &local, args, tail);
                 }
             }
-            match name.as_str() {
+            // Special forms are recognized by unqualified head names only;
+            // a qualified head is always an ordinary call.
+            if namespace.is_some() {
+                return self.compile_call(dst, head, args, tail);
+            }
+            match local.as_str() {
                 "quote" => return self.compile_quote(dst, args),
                 "quasiquote" => return self.compile_quasiquote_form(dst, args),
                 "if" => return self.compile_if(dst, args, tail),
@@ -651,7 +660,11 @@ impl<'v> Compiler<'v> {
         failures: &mut Vec<usize>,
         targets: BindTargets,
     ) -> Result<()> {
-        if let Some(name) = self.vm.symbol_name(pattern).map(str::to_string) {
+        if let Some((namespace, name)) = self.vm.symbol_parts(pattern) {
+            if namespace.is_some() {
+                return Err(syntax("binding names must be unqualified"));
+            }
+            let name = name.to_string();
             if let Some(register) = targets.and_then(|map| map.get(name.as_str()).copied()) {
                 if register != value_reg {
                     self.emit(OpCode::Move, register as u8, value_reg as u8, 0);
@@ -677,7 +690,11 @@ impl<'v> Compiler<'v> {
         let Value::Ref(id) = pattern else {
             return self.compile_literal_pattern(pattern, value_reg, failures);
         };
-        if let Some(name) = self.vm.symbol_name(pattern).map(str::to_string) {
+        if let Some((namespace, name)) = self.vm.symbol_parts(pattern) {
+            if namespace.is_some() {
+                return Err(syntax("binding names must be unqualified"));
+            }
+            let name = name.to_string();
             if let Some(register) = targets.and_then(|map| map.get(name.as_str()).copied()) {
                 if register != value_reg {
                     self.emit(OpCode::Move, register as u8, value_reg as u8, 0);
@@ -750,9 +767,11 @@ impl<'v> Compiler<'v> {
                 Some(flag_symbol) => {
                     let name = self
                         .vm
-                        .symbol_name(flag_symbol)
+                        .unqualified_symbol_name(flag_symbol)
                         .map(str::to_string)
-                        .ok_or_else(|| syntax("&opt presence flag must be a symbol"))?;
+                        .ok_or_else(|| {
+                            syntax("&opt presence flag must be an unqualified symbol")
+                        })?;
                     Some(self.bind_name_register(&name, targets)?)
                 }
                 None => None,
@@ -804,7 +823,7 @@ impl<'v> Compiler<'v> {
         self.emit_native_call(associative, "associative?", &[value_reg])?;
         failures.push(self.emit_jump(OpCode::JmpIfNot, associative as u8));
         for (pattern, key) in &entries {
-            if self.vm.keyword_name(*pattern) == Some("keys") {
+            if self.vm.unqualified_keyword_name(*pattern) == Some("keys") {
                 self.compile_keys_pattern(*key, value_reg, failures, targets)?;
             } else {
                 let key_reg = self.constant_register(*key)?;
@@ -832,22 +851,22 @@ impl<'v> Compiler<'v> {
             _ => return Err(syntax(":keys expects a vector")),
         };
         for item in items {
-            let (name, default) = if let Some(name) = self.vm.symbol_name(item).map(str::to_string)
-            {
-                (name, None)
-            } else if let Some(pair) = self.vm.list_to_vec(item) {
-                if pair.len() != 2 {
+            let (name, default) =
+                if let Some(name) = self.vm.unqualified_symbol_name(item).map(str::to_string) {
+                    (name, None)
+                } else if let Some(pair) = self.vm.list_to_vec(item) {
+                    if pair.len() != 2 {
+                        return Err(syntax(":keys entry must be sym or (sym default)"));
+                    }
+                    let name = self
+                        .vm
+                        .unqualified_symbol_name(pair[0])
+                        .map(str::to_string)
+                        .ok_or_else(|| syntax(":keys entry name must be an unqualified symbol"))?;
+                    (name, Some(pair[1]))
+                } else {
                     return Err(syntax(":keys entry must be sym or (sym default)"));
-                }
-                let name = self
-                    .vm
-                    .symbol_name(pair[0])
-                    .map(str::to_string)
-                    .ok_or_else(|| syntax(":keys entry name must be a symbol"))?;
-                (name, Some(pair[1]))
-            } else {
-                return Err(syntax(":keys entry must be sym or (sym default)"));
-            };
+                };
             let key = self.vm.alloc_keyword(&name);
             let key_reg = self.constant_register(key)?;
             let present = self.reserve()?;
@@ -880,7 +899,7 @@ impl<'v> Compiler<'v> {
         if items.is_empty() {
             return Err(syntax("empty list is not a pattern"));
         }
-        if let Some(name) = self.vm.symbol_name(items[0]) {
+        if let Some(name) = self.vm.unqualified_symbol_name(items[0]) {
             match name {
                 "quote" => {
                     if items.len() != 2 {
@@ -1110,7 +1129,7 @@ impl<'v> Compiler<'v> {
         if items.len() != 2 {
             return None;
         }
-        match self.vm.symbol_name(items[0])? {
+        match self.vm.unqualified_symbol_name(items[0])? {
             "unquote" => Some(("unquote", items[1])),
             "unquote-splicing" => Some(("unquote-splicing", items[1])),
             "quasiquote" => Some(("quasiquote", items[1])),
@@ -1120,7 +1139,7 @@ impl<'v> Compiler<'v> {
 
     /// Collect every name a pattern binds (used to pre-allocate `or` targets).
     fn collect_pattern_names(&self, pattern: Value, out: &mut Vec<String>) {
-        if let Some(name) = self.vm.symbol_name(pattern) {
+        if let Some(name) = self.vm.unqualified_symbol_name(pattern) {
             if !out.iter().any(|existing| existing == name) {
                 out.push(name.to_string());
             }
@@ -1131,7 +1150,10 @@ impl<'v> Compiler<'v> {
         };
         if let Some(items) = self.vm.vector_items(id) {
             for item in &items {
-                if matches!(self.vm.symbol_name(*item), Some("&") | Some("&opt")) {
+                if matches!(
+                    self.vm.unqualified_symbol_name(*item),
+                    Some("&") | Some("&opt")
+                ) {
                     continue;
                 }
                 self.collect_pattern_names(*item, out);
@@ -1140,17 +1162,18 @@ impl<'v> Compiler<'v> {
         }
         if let Some(entries) = self.vm.map_entries(id) {
             for (sub, key) in &entries {
-                if self.vm.keyword_name(*sub) == Some("keys") {
+                if self.vm.unqualified_keyword_name(*sub) == Some("keys") {
                     if let Value::Ref(key_id) = key {
                         if let Some(items) = self.vm.vector_items(*key_id) {
                             for item in items {
-                                if let Some(name) = self.vm.symbol_name(item) {
+                                if let Some(name) = self.vm.unqualified_symbol_name(item) {
                                     if !out.iter().any(|existing| existing == name) {
                                         out.push(name.to_string());
                                     }
                                 } else if let Some(pair) = self.vm.list_to_vec(item) {
-                                    if let Some(name) =
-                                        pair.first().and_then(|sym| self.vm.symbol_name(*sym))
+                                    if let Some(name) = pair
+                                        .first()
+                                        .and_then(|sym| self.vm.unqualified_symbol_name(*sym))
                                     {
                                         if !out.iter().any(|existing| existing == name) {
                                             out.push(name.to_string());
@@ -1170,7 +1193,7 @@ impl<'v> Compiler<'v> {
             if items.is_empty() {
                 return;
             }
-            if let Some(head) = self.vm.symbol_name(items[0]) {
+            if let Some(head) = self.vm.unqualified_symbol_name(items[0]) {
                 match head {
                     "quote" | "pred" | "guard" => {}
                     "quasiquote" => {
@@ -1305,11 +1328,11 @@ impl<'v> Compiler<'v> {
         let mut index = 0;
         while index < items.len() {
             let item = items[index];
-            if let Some(name) = self.vm.symbol_name(item) {
+            if let Some(name) = self.vm.unqualified_symbol_name(item) {
                 if name == "&opt" {
                     index += 1;
                     while index < items.len() {
-                        if let Some(next) = self.vm.symbol_name(items[index]) {
+                        if let Some(next) = self.vm.unqualified_symbol_name(items[index]) {
                             if next == "&" {
                                 break;
                             }
@@ -1342,7 +1365,7 @@ impl<'v> Compiler<'v> {
     }
 
     fn parse_optional(&self, item: Value) -> Result<OptionalPattern> {
-        if self.vm.symbol_name(item).is_some() {
+        if self.vm.unqualified_symbol_name(item).is_some() {
             return Ok(OptionalPattern {
                 pattern: item,
                 default: Value::NIL,
@@ -1353,8 +1376,8 @@ impl<'v> Compiler<'v> {
             if parts.len() == 2 || parts.len() == 3 {
                 let flag = parts.get(2).copied();
                 if let Some(flag) = flag {
-                    if self.vm.symbol_name(flag).is_none() {
-                        return Err(syntax("&opt presence flag must be a symbol"));
+                    if self.vm.unqualified_symbol_name(flag).is_none() {
+                        return Err(syntax("&opt presence flag must be an unqualified symbol"));
                     }
                 }
                 return Ok(OptionalPattern {
@@ -1521,7 +1544,7 @@ impl<'v> Compiler<'v> {
         if args.len() != 2 {
             return Err(syntax("def expects a name and a value"));
         }
-        if self.vm.symbol_name(args[0]).is_some() {
+        if self.vm.symbol_parts(args[0]).is_some() {
             let name = self.definition_name(args[0])?;
             let var = self.vm.ensure_var(self.current_ns, &name);
             self.compile_expr_into(args[1], dst)?;
@@ -1572,8 +1595,10 @@ impl<'v> Compiler<'v> {
             return Err(syntax("set! expects a target and a value"));
         }
         let target = args[0];
-        if let Some(name) = self.vm.symbol_name(target).map(str::to_string) {
-            let reference = self.resolve_name(&name)?;
+        if let Some((namespace, name)) = self.vm.symbol_parts(target) {
+            let namespace = namespace.map(str::to_string);
+            let name = name.to_string();
+            let reference = self.resolve_name(namespace.as_deref(), &name)?;
             self.compile_expr_into(args[1], dst)?;
             match reference {
                 NameRef::Local(register) => {
@@ -1870,7 +1895,7 @@ impl<'v> Compiler<'v> {
     fn try_clause_kind(&self, form: Value) -> Option<&'static str> {
         let items = self.vm.list_to_vec(form)?;
         let head = *items.first()?;
-        match self.vm.symbol_name(head)? {
+        match self.vm.unqualified_symbol_name(head)? {
             "catch" => Some("catch"),
             "finally" => Some("finally"),
             _ => None,
@@ -2034,7 +2059,7 @@ impl<'v> Compiler<'v> {
         if items.len() != 2 {
             return None;
         }
-        let name = self.vm.symbol_name(items[0])?;
+        let name = self.vm.unqualified_symbol_name(items[0])?;
         match name {
             "unquote" => Some(("unquote", items[1])),
             "unquote-splicing" => Some(("unquote-splicing", items[1])),
@@ -2160,7 +2185,7 @@ impl<'v> Compiler<'v> {
         if items.len() != 2 {
             return None;
         }
-        if self.vm.symbol_name(items[0]) == Some("unquote-splicing") {
+        if self.vm.unqualified_symbol_name(items[0]) == Some("unquote-splicing") {
             Some(items[1])
         } else {
             None
@@ -2187,9 +2212,9 @@ impl<'v> Compiler<'v> {
         };
         let name = self
             .vm
-            .symbol_name(*name_value)
+            .unqualified_symbol_name(*name_value)
             .map(str::to_string)
-            .ok_or_else(|| syntax("ns name must be a symbol"))?;
+            .ok_or_else(|| syntax("ns name must be an unqualified symbol"))?;
         let namespace = self.vm.ensure_namespace(&name);
         self.vm.set_current_namespace(namespace);
         self.current_ns = namespace;
@@ -2208,7 +2233,7 @@ impl<'v> Compiler<'v> {
         let Some(head) = items.first().copied() else {
             return Err(syntax("empty ns clause"));
         };
-        match self.vm.keyword_name(head) {
+        match self.vm.unqualified_keyword_name(head) {
             Some("require") => {
                 for spec in &items[1..] {
                     self.require_spec(namespace, *spec)?;
@@ -2228,14 +2253,14 @@ impl<'v> Compiler<'v> {
             };
             let module = self
                 .vm
-                .symbol_name(module_value)
+                .unqualified_symbol_name(module_value)
                 .map(str::to_string)
-                .ok_or_else(|| syntax(":require module must be a symbol"))?;
+                .ok_or_else(|| syntax(":require module must be an unqualified symbol"))?;
             let target = self.vm.require(&module)?;
             crate::vm::apply_require_options(self.vm, namespace, target, &items[1..])?;
             return Ok(());
         }
-        if let Some(module) = self.vm.symbol_name(spec).map(str::to_string) {
+        if let Some(module) = self.vm.unqualified_symbol_name(spec).map(str::to_string) {
             self.vm.require(&module)?;
             return Ok(());
         }
@@ -2250,15 +2275,10 @@ impl<'v> Compiler<'v> {
     }
 
     fn definition_name(&self, value: Value) -> Result<Box<str>> {
-        let name = self
-            .vm
-            .symbol_name(value)
+        self.vm
+            .unqualified_symbol_name(value)
             .map(Box::<str>::from)
-            .ok_or_else(|| syntax("definition name must be a symbol"))?;
-        if name.contains('/') {
-            return Err(syntax("definitions must use an unqualified name"));
-        }
-        Ok(name)
+            .ok_or_else(|| syntax("definitions must use an unqualified name"))
     }
 
     // ------------------------------------------------------------------
@@ -2364,20 +2384,27 @@ impl<'v> Compiler<'v> {
 
     /// Split a parameter vector into required patterns and an optional `&`
     /// rest pattern.
-    fn resolve_name(&mut self, name: &str) -> Result<NameRef> {
-        let func = self.funcs.len() - 1;
-        if let Some(register) = self.find_local(func, name) {
-            return Ok(NameRef::Local(register));
+    fn resolve_name(&mut self, namespace: Option<&str>, name: &str) -> Result<NameRef> {
+        // Locals and upvalues are always unqualified names.
+        if namespace.is_none() {
+            let func = self.funcs.len() - 1;
+            if let Some(register) = self.find_local(func, name) {
+                return Ok(NameRef::Local(register));
+            }
+            if let Some(index) = self.resolve_upvalue(func, name) {
+                return Ok(NameRef::Upvalue(index));
+            }
         }
-        if let Some(index) = self.resolve_upvalue(func, name) {
-            return Ok(NameRef::Upvalue(index));
-        }
-        if let Some(var) = self.vm.resolve_var_in(self.current_ns, name) {
+        if let Some(var) = self.vm.resolve_parts(self.current_ns, namespace, name) {
             return Ok(NameRef::Var(var));
         }
+        let qualified = match namespace {
+            Some(namespace) => format!("{namespace}/{name}"),
+            None => name.to_string(),
+        };
         Err(Error::exception(
             "syntax",
-            format!("unbound symbol: {name}"),
+            format!("unbound symbol: {qualified}"),
         ))
     }
 

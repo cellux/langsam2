@@ -74,6 +74,14 @@ Resolution rules are:
 - `namespace/protocol/method` resolves a protocol method;
 - other slash counts are rejected initially.
 
+> **Superseded (20261218):** the three-component `namespace/protocol/method`
+> resolution form is *not* implemented in executable Langsam; protocol
+> dispatch remains explicit. Symbols and keywords now store separate
+> structured namespace/name components (shared qualification grammar). `/`
+> is a valid unqualified name, `ns//` qualifies `/`, and `/foo`, `foo/`,
+> `//`, and `a/b/c` are `read` errors. See
+> `docs/20261218-namespaced-symbols-and-keywords/`.
+
 `require` can refer a protocol method and bind it under its terminal name, with explicit renaming available for collisions.
 
 ## 5. Runtime value model

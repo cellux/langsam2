@@ -6,7 +6,10 @@
 //! in P8.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::hash::{Hash, Hasher};
+use std::ops::Deref;
 use std::rc::Rc;
 
 use crate::bytecode::FunctionProto;
@@ -33,8 +36,18 @@ pub type NativeFn = fn(&mut Vm, &[Value]) -> Result<Value>;
 pub enum Object {
     String(Box<str>),
     Buffer(Vec<u8>),
-    Symbol(Box<str>),
-    Keyword(Box<str>),
+    Symbol {
+        /// The optional interned namespace component.
+        namespace: Option<InternedText>,
+        /// The interned local-name component.
+        name: InternedText,
+    },
+    Keyword {
+        /// The optional interned namespace component.
+        namespace: Option<InternedText>,
+        /// The interned local-name component.
+        name: InternedText,
+    },
     Cons {
         car: Value,
         cdr: Value,
@@ -113,6 +126,63 @@ pub enum Object {
     },
 }
 
+/// Interned component text shared by symbols and keywords.
+///
+/// A handle is a reference-counted string with content-based equality and
+/// hashing, so two spellings of the same component compare and hash alike.
+/// Handles are produced only by [`Heap::intern_text`]; ordinary Langsam strings
+/// are never wrapped in one, which keeps them non-interned and collectable.
+#[derive(Clone, Debug)]
+pub struct InternedText(Rc<str>);
+
+impl InternedText {
+    fn new(text: &str) -> Self {
+        InternedText(Rc::from(text))
+    }
+
+    /// The text as a string slice.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Deref for InternedText {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::borrow::Borrow<str> for InternedText {
+    fn borrow(&self) -> &str {
+        &self.0
+    }
+}
+
+impl PartialEq for InternedText {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl Eq for InternedText {}
+
+impl Hash for InternedText {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_str().hash(state);
+    }
+}
+
+impl fmt::Display for InternedText {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// The `(namespace, name)` components of an interned symbol or keyword.
+pub type InternedParts = (Option<InternedText>, InternedText);
+
 /// The state of a captured variable (D1 open/closed upvalues).
 #[derive(Debug, Clone, Copy)]
 pub enum UpvalueState {
@@ -148,8 +218,8 @@ impl Object {
         match self {
             Object::String(_) => "String",
             Object::Buffer(_) => "Buffer",
-            Object::Symbol(_) => "Symbol",
-            Object::Keyword(_) => "Keyword",
+            Object::Symbol { .. } => "Symbol",
+            Object::Keyword { .. } => "Keyword",
             Object::Cons { .. } => "Cons",
             Object::Vector(_) => "Vector",
             Object::Tuple(_) => "Tuple",
@@ -246,8 +316,8 @@ impl Object {
             Object::Method { protocol, .. } => visit(*protocol),
             Object::String(_)
             | Object::Buffer(_)
-            | Object::Symbol(_)
-            | Object::Keyword(_)
+            | Object::Symbol { .. }
+            | Object::Keyword { .. }
             | Object::Native { .. }
             | Object::Protocol { .. }
             | Object::Foreign { .. } => {}
@@ -266,8 +336,9 @@ pub struct Heap {
     free: Vec<u32>,
     #[cfg(debug_assertions)]
     generations: Vec<u32>,
-    symbols: HashMap<Box<str>, ObjId>,
-    keywords: HashMap<Box<str>, ObjId>,
+    texts: HashSet<InternedText>,
+    symbols: HashMap<InternedParts, ObjId>,
+    keywords: HashMap<InternedParts, ObjId>,
     live: usize,
     allocations: usize,
 }
@@ -285,6 +356,7 @@ impl Heap {
             free: Vec::new(),
             #[cfg(debug_assertions)]
             generations: Vec::new(),
+            texts: HashSet::new(),
             symbols: HashMap::new(),
             keywords: HashMap::new(),
             live: 0,
@@ -392,27 +464,56 @@ impl Heap {
         self.slots.len()
     }
 
-    /// Intern a symbol by name, returning the existing handle if present.
+    /// Intern a component of symbol/keyword text, returning a shared handle.
+    ///
+    /// Component text is used only by interned symbols and keywords and may
+    /// remain permanently interned in this milestone.
+    pub fn intern_text(&mut self, text: &str) -> InternedText {
+        if let Some(existing) = self.texts.get(text) {
+            return existing.clone();
+        }
+        let handle = InternedText::new(text);
+        self.texts.insert(handle.clone());
+        handle
+    }
+
+    /// Intern a symbol by its `(namespace, name)` components, returning the
+    /// existing handle if present.
     ///
     /// Interned symbols are permanent: the collector treats them as roots.
-    pub fn intern_symbol(&mut self, name: &str) -> ObjId {
-        if let Some(&id) = self.symbols.get(name) {
+    pub fn intern_symbol(&mut self, namespace: Option<&str>, name: &str) -> ObjId {
+        let key = (
+            namespace.map(|ns| self.intern_text(ns)),
+            self.intern_text(name),
+        );
+        if let Some(&id) = self.symbols.get(&key) {
             return id;
         }
-        let id = self.alloc(Object::Symbol(name.into()));
-        self.symbols.insert(name.into(), id);
+        let id = self.alloc(Object::Symbol {
+            namespace: key.0.clone(),
+            name: key.1.clone(),
+        });
+        self.symbols.insert(key, id);
         id
     }
 
-    /// Intern a keyword by name, returning the existing handle if present.
+    /// Intern a keyword by its `(namespace, name)` components, returning the
+    /// existing handle if present.
     ///
     /// Interned keywords are permanent: the collector treats them as roots.
-    pub fn intern_keyword(&mut self, name: &str) -> ObjId {
-        if let Some(&id) = self.keywords.get(name) {
+    pub fn intern_keyword(&mut self, namespace: Option<&str>, name: &str) -> ObjId {
+        let key = (
+            namespace.map(|ns| self.intern_text(ns)),
+            self.intern_text(name),
+        );
+        if let Some(&id) = self.keywords.get(&key) {
             return id;
         }
-        let id = self.alloc(Object::Keyword(name.into()));
-        self.keywords.insert(name.into(), id);
+        let id = self.alloc(Object::Keyword {
+            namespace: key.0.clone(),
+            name: key.1.clone(),
+        });
+        self.keywords.insert(key, id);
         id
     }
 
@@ -470,18 +571,37 @@ mod tests {
     }
 
     #[test]
-    fn symbols_and_keywords_intern_by_name() {
+    fn symbols_and_keywords_intern_by_components() {
         let mut heap = Heap::new();
-        let a = heap.intern_symbol("foo");
-        let b = heap.intern_symbol("foo");
-        assert_eq!(a, b, "same symbol name must intern to the same id");
-        assert_eq!(heap.len(), 1);
-
-        let k1 = heap.intern_keyword("bar");
-        let k2 = heap.intern_keyword("bar");
-        assert_eq!(k1, k2, "same keyword name must intern to the same id");
-        assert_ne!(a, k1, "symbols and keywords are distinct objects");
+        let a = heap.intern_symbol(None, "foo");
+        let b = heap.intern_symbol(None, "foo");
+        assert_eq!(a, b, "same symbol pair must intern to the same id");
+        let qualified = heap.intern_symbol(Some("ns"), "foo");
+        assert_ne!(a, qualified, "unqualified and qualified differ");
         assert_eq!(heap.len(), 2);
+
+        let k1 = heap.intern_keyword(None, "bar");
+        let k2 = heap.intern_keyword(None, "bar");
+        assert_eq!(k1, k2, "same keyword pair must intern to the same id");
+        assert_ne!(a, k1, "symbols and keywords are distinct objects");
+        assert_eq!(heap.len(), 3);
+    }
+
+    #[test]
+    fn component_text_is_shared_between_kinds() {
+        let mut heap = Heap::new();
+        let symbol = heap.intern_symbol(Some("shared"), "name");
+        let keyword = heap.intern_keyword(Some("shared"), "name");
+        let (symbol_ns, symbol_name) = match heap.get(symbol) {
+            Object::Symbol { namespace, name } => (namespace.clone(), name.clone()),
+            other => panic!("unexpected object: {other:?}"),
+        };
+        let (keyword_ns, keyword_name) = match heap.get(keyword) {
+            Object::Keyword { namespace, name } => (namespace.clone(), name.clone()),
+            other => panic!("unexpected object: {other:?}"),
+        };
+        assert!(Rc::ptr_eq(&symbol_ns.unwrap().0, &keyword_ns.unwrap().0));
+        assert!(Rc::ptr_eq(&symbol_name.0, &keyword_name.0));
     }
 
     #[test]
@@ -496,8 +616,8 @@ mod tests {
     #[test]
     fn interned_ids_cover_symbols_and_keywords() {
         let mut heap = Heap::new();
-        let s = heap.intern_symbol("s");
-        let k = heap.intern_keyword("k");
+        let s = heap.intern_symbol(None, "s");
+        let k = heap.intern_keyword(None, "k");
         let mut ids: Vec<ObjId> = heap.interned_ids().collect();
         ids.sort_by_key(|id| id.index());
         assert_eq!(ids, vec![s, k]);

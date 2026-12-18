@@ -1,0 +1,9 @@
+foo
+ns/foo
+/
+ns//
+:key
+:ns/kw
+:/
+:ns//
+:user/foo

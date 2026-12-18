@@ -137,7 +137,7 @@ impl Vm {
     pub(crate) fn record_field_index(&self, descriptor: ObjId, key: Value) -> Option<usize> {
         let name = match key {
             Value::Ref(id) => match self.heap.get(id) {
-                Object::Keyword(name) | Object::Symbol(name) => &**name,
+                Object::Keyword { name, .. } | Object::Symbol { name, .. } => name.as_str(),
                 _ => return None,
             },
             _ => return None,
@@ -472,33 +472,17 @@ fn convert_buffer(vm: &mut Vm, arg: Value) -> Result<Value> {
 }
 
 fn convert_named(vm: &mut Vm, arg: Value, keyword: bool) -> Result<Value> {
-    let Value::Ref(id) = arg else {
-        return Err(Error::exception(
+    let what = if keyword { "Keyword" } else { "Symbol" };
+    let (namespace, name) = crate::vm::name_parts(vm, arg, what).map_err(|_| {
+        Error::exception(
             "cast",
-            format!(
-                "cannot convert a {} to a {}",
-                vm.type_name(arg),
-                if keyword { "Keyword" } else { "Symbol" }
-            ),
-        ));
-    };
-    let name = match vm.heap.get(id) {
-        Object::String(name) | Object::Symbol(name) | Object::Keyword(name) => name.to_string(),
-        _ => {
-            return Err(Error::exception(
-                "cast",
-                format!(
-                    "cannot convert a {} to a {}",
-                    vm.type_name(arg),
-                    if keyword { "Keyword" } else { "Symbol" }
-                ),
-            ))
-        }
-    };
+            format!("cannot convert a {} to a {what}", vm.type_name(arg)),
+        )
+    })?;
     Ok(if keyword {
-        vm.alloc_keyword(&name)
+        vm.alloc_keyword_parts(namespace.as_deref(), &name)
     } else {
-        vm.alloc_symbol(&name)
+        vm.alloc_symbol_parts(namespace.as_deref(), &name)
     })
 }
 
@@ -507,9 +491,12 @@ pub(crate) fn resolve_type_value(vm: &Vm, value: Value) -> Result<ObjId> {
     match value {
         Value::Ref(id) => match vm.heap.get(id) {
             Object::Type { .. } => Ok(id),
-            Object::Symbol(name) => {
+            Object::Symbol { .. } => {
+                let Some((symbol_namespace, name)) = vm.symbol_parts(value) else {
+                    return Err(Error::exception("type", "expected a Type"));
+                };
                 let var = vm
-                    .resolve_var(name)
+                    .resolve_parts(vm.current_namespace, symbol_namespace, name)
                     .ok_or_else(|| Error::exception("type", format!("unbound type: {name}")))?;
                 match vm.var_value(var) {
                     Value::Ref(id) if matches!(vm.heap.get(id), Object::Type { .. }) => Ok(id),
@@ -577,9 +564,9 @@ pub(crate) fn native_deftype(vm: &mut Vm, args: &[Value]) -> Result<Value> {
         ));
     }
     let name = vm
-        .symbol_name(args[0])
+        .unqualified_symbol_name(args[0])
         .map(str::to_string)
-        .ok_or_else(|| Error::exception("syntax", "deftype name must be a symbol"))?;
+        .ok_or_else(|| Error::exception("syntax", "deftype name must be an unqualified symbol"))?;
     let (parent, fields_value) = if args.len() == 3 {
         (Some(resolve_type_value(vm, args[1])?), args[2])
     } else {
@@ -600,9 +587,11 @@ pub(crate) fn native_deftype(vm: &mut Vm, args: &[Value]) -> Result<Value> {
     let mut own_fields = Vec::with_capacity(fields.len());
     for field in fields {
         let field = vm
-            .symbol_name(field)
+            .unqualified_symbol_name(field)
             .map(Box::<str>::from)
-            .ok_or_else(|| Error::exception("syntax", "deftype fields must be symbols"))?;
+            .ok_or_else(|| {
+                Error::exception("syntax", "deftype fields must be unqualified symbols")
+            })?;
         own_fields.push(field);
     }
     let type_id = vm.define_type(&name, parent, own_fields)?;

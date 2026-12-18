@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 
 use crate::error::{Error, Result};
+use crate::naming::parse_qualified;
 use crate::value::Value;
 use crate::vm::Vm;
 
@@ -473,23 +474,26 @@ impl<'v, 's> Reader<'v, 's> {
         if token.is_empty() {
             return Err(read_error("keyword requires a name"));
         }
-        let name = if auto {
-            self.resolve_auto_keyword(token)?
-        } else {
-            validate_keyword_name(token)?;
-            token.to_string()
-        };
-        Ok(self.vm.alloc_keyword(&name))
+        if auto {
+            let (namespace, name) = self.resolve_auto_keyword(token)?;
+            return Ok(self.vm.alloc_keyword_parts(Some(&namespace), name));
+        }
+        let qualified = parse_qualified(token)
+            .map_err(|err| read_error(format!("invalid keyword: {}", err.message())))?;
+        Ok(self
+            .vm
+            .alloc_keyword_parts(qualified.namespace, qualified.name))
     }
 
-    fn resolve_auto_keyword(&self, token: &str) -> Result<String> {
-        validate_keyword_name(token)?;
-        match token.split_once('/') {
-            Some((alias, name)) => match self.context.aliases.get(alias) {
-                Some(namespace) => Ok(format!("{namespace}/{name}")),
+    fn resolve_auto_keyword<'t>(&self, token: &'t str) -> Result<(String, &'t str)> {
+        let qualified = parse_qualified(token)
+            .map_err(|err| read_error(format!("invalid keyword: {}", err.message())))?;
+        match qualified.namespace {
+            Some(alias) => match self.context.aliases.get(alias) {
+                Some(namespace) => Ok((namespace.clone(), qualified.name)),
                 None => Err(read_error(format!("unknown namespace alias: {alias}"))),
             },
-            None => Ok(format!("{}/{}", self.context.current_namespace, token)),
+            None => Ok((self.context.current_namespace.clone(), qualified.name)),
         }
     }
 
@@ -513,12 +517,17 @@ impl<'v, 's> Reader<'v, 's> {
         if starts_number {
             parse_number(token)
         } else {
-            // Symbols are taken verbatim. `/` and `.` are ordinary symbol
-            // characters: `namespace/name` is a namespace-qualified symbol
-            // resolved at compile time (D7), and `foo.bar` member syntax is
-            // deferred (PLAN.md §4). The C reader's `(a 'b)` / `(cons a 'b)`
-            // sugar and the member-call eval rule are not reproduced in v2.
-            Ok(self.vm.alloc_symbol(token))
+            // Symbols carry structured namespace/name components from the
+            // shared qualification grammar. `.` remains an ordinary name
+            // character (`foo.bar` is one unqualified symbol); `foo.bar` member
+            // syntax is deferred (PLAN.md §4). The C reader's `(a 'b)` /
+            // `(cons a 'b)` sugar and the member-call eval rule are not
+            // reproduced in v2.
+            let qualified = parse_qualified(token)
+                .map_err(|err| read_error(format!("invalid symbol: {}", err.message())))?;
+            Ok(self
+                .vm
+                .alloc_symbol_parts(qualified.namespace, qualified.name))
         }
     }
 
@@ -559,21 +568,6 @@ fn hex_digit(byte: u8) -> Option<u8> {
         b'A'..=b'F' => Some(byte - b'A' + 10),
         _ => None,
     }
-}
-
-fn validate_keyword_name(token: &str) -> Result<()> {
-    let slashes = token.matches('/').count();
-    if slashes > 1 {
-        return Err(read_error(
-            "keyword may have at most one namespace separator",
-        ));
-    }
-    if let Some((namespace, name)) = token.split_once('/') {
-        if namespace.is_empty() || name.is_empty() {
-            return Err(read_error("keyword namespace and name must be non-empty"));
-        }
-    }
-    Ok(())
 }
 
 // ----------------------------------------------------------------------
@@ -808,14 +802,24 @@ mod tests {
         assert_eq!(repr_read(&mut vm, "-"), "-");
         assert_eq!(repr_read(&mut vm, "+"), "+");
         assert_eq!(repr_read(&mut vm, "..."), "...");
-        // `namespace/name` is a namespace-qualified symbol, not reader sugar.
+        // `namespace/name` is a namespace-qualified symbol.
         assert_eq!(repr_read(&mut vm, "a/b"), "a/b");
-        // `namespace/protocol/method` is likewise a plain symbol (D7).
-        assert_eq!(repr_read(&mut vm, "a/b/c"), "a/b/c");
+        // `ns//` is a qualified operator spelling whose name is `/`.
+        assert_eq!(repr_read(&mut vm, "a//"), "a//");
+        // `/` is the unqualified division symbol.
+        assert_eq!(repr_read(&mut vm, "/"), "/");
         // `foo.bar` member syntax is deferred, so `.` is an ordinary symbol
         // character (PLAN.md §4).
         assert_eq!(repr_read(&mut vm, "foo.bar"), "foo.bar");
-        assert_eq!(repr_read(&mut vm, "a/"), "a/");
+    }
+
+    #[test]
+    fn malformed_qualified_symbols_are_rejected() {
+        let mut vm = Vm::new();
+        for source in ["/foo", "foo/", "//", "a/b/c", "a//b"] {
+            let err = read_err(&mut vm, source);
+            assert_eq!(err.kind(), "read", "{source:?}");
+        }
     }
 
     #[test]
@@ -823,7 +827,18 @@ mod tests {
         let mut vm = Vm::new();
         assert_eq!(repr_read(&mut vm, ":k"), ":k");
         assert_eq!(repr_read(&mut vm, ":ns/name"), ":ns/name");
+        assert_eq!(repr_read(&mut vm, ":ns//"), ":ns//");
+        assert_eq!(repr_read(&mut vm, ":/"), ":/");
         assert_eq!(repr_read(&mut vm, "::k"), ":user/k");
+    }
+
+    #[test]
+    fn malformed_qualified_keywords_are_rejected() {
+        let mut vm = Vm::new();
+        for source in [":/foo", ":foo/", "://", ":a/b/c"] {
+            let err = read_err(&mut vm, source);
+            assert_eq!(err.kind(), "read", "{source:?}");
+        }
     }
 
     #[test]

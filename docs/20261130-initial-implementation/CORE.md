@@ -31,6 +31,7 @@ Only `nil` and `false` are falsey; every other value (including `0`, `0.0`,
   `#\formfeed`, `#\nul`, `#\u{...}`
 - keywords `:name`, `:ns/name`, `::name`, `::alias/name`
 - symbols are taken verbatim; `namespace/name` is a qualified symbol
+  (structured namespace/name components since the 20261218 milestone)
 - quote sugar `'x` `` `x `` `,x` `,@x`, deref sugar `@x`
 - lists `(...)` (including dotted `(a . b)`)
 - tuples `[...]` (immutable) and vectors `@[...]` (mutable)

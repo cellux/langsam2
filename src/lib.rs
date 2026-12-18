@@ -21,6 +21,7 @@ pub(crate) mod gc;
 pub(crate) mod heap;
 pub(crate) mod map;
 pub(crate) mod namespace;
+pub(crate) mod naming;
 pub(crate) mod protocols;
 pub(crate) mod types;
 

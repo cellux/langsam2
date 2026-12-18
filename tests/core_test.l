@@ -79,6 +79,70 @@
 ; `::foo` is `:user/foo`.
 (assert (= ::foo :user/foo))
 
+; --- namespaced symbols and keywords ---------------------------------------
+;
+; Symbols and keywords carry separate namespace and local-name components. The
+; stored namespace is the exact text written in source (aliases are not
+; resolved at read time); `name` returns only the local component and
+; `namespace` returns the written namespace or `nil`.
+
+(assert (= (name 'foo) "foo"))
+(assert (= (name 'ns/foo) "foo"))
+(assert (= (namespace 'foo) nil))
+(assert (= (namespace 'ns/foo) "ns"))
+(assert (= (name :ns/kw) "kw"))
+(assert (= (namespace :ns/kw) "ns"))
+(assert (= (namespace :key) nil))
+
+; `/` is a valid unqualified symbol/keyword name; `ns//` qualifies `/`.
+(assert (= (name '/) "/"))
+(assert (= (namespace '/) nil))
+(assert (= (name :/) "/"))
+(assert (= (name 'ns//) "/"))
+(assert (= (namespace 'ns//) "ns"))
+(assert (= (name :ns//) "/"))
+
+; `name` rejects strings; `namespace` accepts only symbols and keywords.
+(assert (= (try (name "foo") (catch e (ex-kind e))) 'type))
+(assert (= (try (namespace "ns") (catch e (ex-kind e))) 'type))
+
+; `symbol` and `keyword` parse the shared qualification grammar and preserve
+; the components of existing symbols/keywords.
+(assert (= (symbol "ns/foo") 'ns/foo))
+(assert (= (symbol 'ns/foo) 'ns/foo))
+(assert (= (name (symbol "ns/foo")) "foo"))
+(assert (= (keyword "ns/foo") :ns/foo))
+(assert (= (keyword :ns/foo) :ns/foo))
+(assert (= (namespace (keyword "ns/foo")) "ns"))
+(assert (= (symbol "/") '/))
+(assert (= (keyword "ns//") :ns//))
+(assert (= (try (symbol "/foo") (catch e (ex-kind e))) 'cast))
+(assert (= (try (keyword "a/b/c") (catch e (ex-kind e))) 'cast))
+
+; Malformed source syntax raises a read error, matching the reader grammar.
+(assert (= (try (read-string "a/b/c") (catch e (ex-kind e))) 'read))
+(assert (= (try (read-string ":") (catch e (ex-kind e))) 'read))
+(assert (= (try (read-string ":a/b/c") (catch e (ex-kind e))) 'read))
+
+; Equal components intern to one object; symbols and keywords stay distinct.
+(assert (eq 'ns/foo 'ns/foo))
+(assert (eq :ns/kw :ns/kw))
+(assert (not (eq 'ns/foo 'foo)))
+(assert (not (= 'foo :foo)))
+
+; `name` and `namespace` allocate ordinary (non-interned) strings.
+(assert (= (name 'foo) "foo"))
+(assert (not (eq (name 'foo) (name 'foo))))
+(assert (not (eq (namespace 'ns/foo) (namespace 'ns/foo))))
+
+; Repr/read round trips preserve the structured components.
+(assert (= (repr 'ns/foo) "ns/foo"))
+(assert (= (repr :ns/foo) ":ns/foo"))
+(assert (= (repr '/) "/"))
+(assert (= (repr 'a//) "a//"))
+(assert (= (read-string (repr 'a//)) 'a//))
+(assert (= (read-string ":ns//") :ns//))
+
 ; --- collections -----------------------------------------------------------
 
 ; Lists are immutable cons cells; proper and dotted lists are both readable.
@@ -741,6 +805,12 @@
 (refer 'langsam.schema 'validate)
 (assert (= (schema/valid? Int 1) true))
 (assert (= (validate Int 2) 2))
+
+; A symbol's written namespace is preserved verbatim (aliases are not resolved
+; at read time), while `qualify-symbol` resolves the alias to a full name.
+(assert (= (namespace 'schema/validate) "schema"))
+(assert (= (name 'schema/validate) "validate"))
+(assert (= (qualify-symbol 'schema/validate) 'langsam.schema/validate))
 
 ; `in-ns` switches back at runtime; the next top-level form compiles in `user`.
 (in-ns 'user)

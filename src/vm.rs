@@ -185,14 +185,24 @@ impl Vm {
         Value::object(id)
     }
 
-    /// Intern and return a symbol value.
+    /// Intern and return an unqualified symbol value.
     pub fn alloc_symbol(&mut self, name: &str) -> Value {
-        Value::object(self.heap.intern_symbol(name))
+        Value::object(self.heap.intern_symbol(None, name))
     }
 
-    /// Intern and return a keyword value.
+    /// Intern and return a symbol value from its namespace/name components.
+    pub fn alloc_symbol_parts(&mut self, namespace: Option<&str>, name: &str) -> Value {
+        Value::object(self.heap.intern_symbol(namespace, name))
+    }
+
+    /// Intern and return an unqualified keyword value.
     pub fn alloc_keyword(&mut self, name: &str) -> Value {
-        Value::object(self.heap.intern_keyword(name))
+        Value::object(self.heap.intern_keyword(None, name))
+    }
+
+    /// Intern and return a keyword value from its namespace/name components.
+    pub fn alloc_keyword_parts(&mut self, namespace: Option<&str>, name: &str) -> Value {
+        Value::object(self.heap.intern_keyword(namespace, name))
     }
 
     pub fn alloc_cons(&mut self, car: Value, cdr: Value) -> Value {
@@ -507,8 +517,8 @@ impl Vm {
     pub(crate) fn string_form(&self, value: Value) -> String {
         match value {
             Value::Ref(id) => match self.heap.get(id) {
-                Object::String(text) | Object::Symbol(text) => text.to_string(),
-                Object::Keyword(text) => format!(":{text}"),
+                Object::String(text) => text.to_string(),
+                Object::Symbol { .. } | Object::Keyword { .. } => self.repr(value),
                 Object::StringSlice { base, start, end } => match self.heap.get(*base) {
                     Object::String(text) => text.chars().skip(*start).take(*end - *start).collect(),
                     _ => self.repr(value),
@@ -525,7 +535,7 @@ impl Vm {
         if let Value::Ref(id) = value {
             if matches!(
                 self.heap.get(id),
-                Object::Keyword(_)
+                Object::Keyword { .. }
                     | Object::Map(_)
                     | Object::Struct(_)
                     | Object::Vector(_)
@@ -601,6 +611,7 @@ impl Vm {
         self.define_native("repr", native_repr);
         self.define_native("str", native_str);
         self.define_native("name", native_name);
+        self.define_native("namespace", native_namespace);
         self.define_native("hash", native_hash);
         self.define_native("format", native_format);
         self.define_native_macro("swap!", native_swap);
@@ -667,18 +678,23 @@ impl Vm {
         self.define_native("keyword", native_keyword);
     }
 
-    /// Resolve a (possibly qualified) symbol name to a Var using the D7 order
-    /// (qualified, refer, namespace, core). Locals are not considered.
-    pub fn resolve_var_in(&self, namespace: ObjId, name: &str) -> Option<ObjId> {
-        if let Some((namespace_part, var_name)) = name.split_once('/') {
+    /// Resolve a symbol's structured components to a Var using the D7 order.
+    ///
+    /// A symbol with a namespace component resolves that component first as a
+    /// current-namespace alias, then as a full namespace name, and looks up the
+    /// local name in the target namespace. An unqualified symbol walks refer,
+    /// namespace, core var, and core refer. Locals are not considered.
+    pub fn resolve_parts(
+        &self,
+        namespace: ObjId,
+        symbol_namespace: Option<&str>,
+        name: &str,
+    ) -> Option<ObjId> {
+        if let Some(part) = symbol_namespace {
             let target = self
-                .find_alias(namespace, namespace_part)
-                .or_else(|| self.find_namespace(namespace_part));
-            if let Some(target) = target {
-                if let Some(var) = self.find_var(target, var_name) {
-                    return Some(var);
-                }
-            }
+                .find_alias(namespace, part)
+                .or_else(|| self.find_namespace(part))?;
+            return self.find_var(target, name);
         }
         if let Some(var) = self.find_refer(namespace, name) {
             return Some(var);
@@ -695,7 +711,12 @@ impl Vm {
         self.find_refer(self.core_namespace, name)
     }
 
-    /// Resolve a symbol name against the current namespace.
+    /// Resolve an unqualified symbol name in `namespace`.
+    pub fn resolve_var_in(&self, namespace: ObjId, name: &str) -> Option<ObjId> {
+        self.resolve_parts(namespace, None, name)
+    }
+
+    /// Resolve an unqualified symbol name against the current namespace.
     pub fn resolve_var(&self, name: &str) -> Option<ObjId> {
         self.resolve_var_in(self.current_namespace, name)
     }
@@ -708,10 +729,12 @@ impl Vm {
         let Some(head) = items.first().copied() else {
             return Ok(None);
         };
-        let Some(name) = self.symbol_name(head).map(str::to_string) else {
+        let Some((symbol_namespace, name)) = self.symbol_parts(head) else {
             return Ok(None);
         };
-        let Some(var) = self.resolve_var_in(namespace, &name) else {
+        let symbol_namespace = symbol_namespace.map(str::to_string);
+        let name = name.to_string();
+        let Some(var) = self.resolve_parts(namespace, symbol_namespace.as_deref(), &name) else {
             return Ok(None);
         };
         if !self.var_is_macro(var) {
@@ -882,8 +905,8 @@ impl Vm {
                     })
                 }
                 // Opaque identity-equality built-ins keep identity hashes.
-                Object::Symbol(_)
-                | Object::Keyword(_)
+                Object::Symbol { .. }
+                | Object::Keyword { .. }
                 | Object::Function { .. }
                 | Object::Native { .. }
                 | Object::Type { .. }
@@ -1890,7 +1913,7 @@ impl Vm {
     fn invoke_value(&mut self, callee: Value, args: &[Value]) -> Result<Value> {
         if let Value::Ref(id) = callee {
             match self.heap.get(id) {
-                Object::Keyword(_) => {
+                Object::Keyword { .. } => {
                     let Some(collection) = args.first() else {
                         return Err(Error::exception(
                             "invoke",
@@ -2001,24 +2024,62 @@ impl Vm {
         self.heap.get_mut(id)
     }
 
-    /// The name of `value`, if it is a symbol.
-    pub(crate) fn symbol_name(&self, value: Value) -> Option<&str> {
+    /// The `(namespace, local name)` components of a symbol value.
+    pub(crate) fn symbol_parts(&self, value: Value) -> Option<(Option<&str>, &str)> {
         match value {
             Value::Ref(id) => match self.heap.get(id) {
-                Object::Symbol(name) => Some(name),
+                Object::Symbol { namespace, name } => {
+                    Some((namespace.as_ref().map(|ns| ns.as_str()), name.as_str()))
+                }
                 _ => None,
             },
             _ => None,
         }
     }
 
-    /// The name of `value`, if it is a keyword.
-    pub(crate) fn keyword_name(&self, value: Value) -> Option<&str> {
+    /// The `(namespace, local name)` components of a keyword value.
+    pub(crate) fn keyword_parts(&self, value: Value) -> Option<(Option<&str>, &str)> {
         match value {
             Value::Ref(id) => match self.heap.get(id) {
-                Object::Keyword(name) => Some(name),
+                Object::Keyword { namespace, name } => {
+                    Some((namespace.as_ref().map(|ns| ns.as_str()), name.as_str()))
+                }
                 _ => None,
             },
+            _ => None,
+        }
+    }
+
+    /// The local name of a symbol, qualified or not. Use [`Self::symbol_parts`]
+    /// when the namespace component matters, or
+    /// [`Self::unqualified_symbol_name`] to require an unqualified symbol.
+    pub(crate) fn symbol_name(&self, value: Value) -> Option<&str> {
+        self.symbol_parts(value).map(|(_, name)| name)
+    }
+
+    /// The local name of a keyword, qualified or not. Use
+    /// [`Self::keyword_parts`] when the namespace component matters, or
+    /// [`Self::unqualified_keyword_name`] to require an unqualified keyword.
+    pub(crate) fn keyword_name(&self, value: Value) -> Option<&str> {
+        self.keyword_parts(value).map(|(_, name)| name)
+    }
+
+    /// The local name of an *unqualified* symbol, or `None` if it is qualified
+    /// or not a symbol. Use [`Self::symbol_name`]/[`Self::symbol_parts`] for a
+    /// qualified symbol.
+    pub(crate) fn unqualified_symbol_name(&self, value: Value) -> Option<&str> {
+        match self.symbol_parts(value) {
+            Some((None, name)) => Some(name),
+            _ => None,
+        }
+    }
+
+    /// The local name of an *unqualified* keyword, or `None` if it is qualified
+    /// or not a keyword. Use [`Self::keyword_name`]/[`Self::keyword_parts`] for
+    /// a qualified keyword.
+    pub(crate) fn unqualified_keyword_name(&self, value: Value) -> Option<&str> {
+        match self.keyword_parts(value) {
+            Some((None, name)) => Some(name),
             _ => None,
         }
     }
@@ -2201,9 +2262,11 @@ impl Vm {
                 return self.isa_type(value, type_value);
             }
         }
-        match self.symbol_name(type_value) {
-            Some(name) => {
-                if let Some(var) = self.resolve_var(name) {
+        match self.symbol_parts(type_value) {
+            Some((symbol_namespace, name)) => {
+                if let Some(var) =
+                    self.resolve_parts(self.current_namespace, symbol_namespace, name)
+                {
                     let resolved = self.var_value(var);
                     if let Value::Ref(id) = resolved {
                         if matches!(self.heap.get(id), Object::Type { .. }) {
@@ -2430,8 +2493,14 @@ impl Vm {
             Value::Char(c) => format_char(c),
             Value::Ref(id) => match self.heap.get(id) {
                 Object::String(s) => format_string(s),
-                Object::Symbol(s) => s.to_string(),
-                Object::Keyword(k) => format!(":{k}"),
+                Object::Symbol { namespace, name } => match namespace {
+                    Some(namespace) => format!("{}/{}", namespace, name),
+                    None => name.to_string(),
+                },
+                Object::Keyword { namespace, name } => match namespace {
+                    Some(namespace) => format!(":{}/{}", namespace, name),
+                    None => format!(":{name}"),
+                },
                 Object::Cons { .. } => self.repr_list(id, depth),
                 Object::Vector(items) => {
                     let mut out = String::from("@[");
@@ -2700,7 +2769,7 @@ impl Vm {
         };
         match self.heap.get(id) {
             Object::Namespace(_) => Ok(id),
-            Object::Symbol(name) | Object::Keyword(name) => self
+            Object::Symbol { name, .. } | Object::Keyword { name, .. } => self
                 .find_namespace(name)
                 .ok_or_else(|| Error::exception("eval", format!("unknown namespace: {name}"))),
             _ => Err(Error::exception("eval", "expected a namespace")),
@@ -3418,7 +3487,8 @@ pub(crate) fn build_call(vm: &mut Vm, name: &str, args: &[Value]) -> Value {
 fn text_of(vm: &Vm, value: Value) -> Option<String> {
     match value {
         Value::Ref(id) => match vm.heap.get(id) {
-            Object::Symbol(text) | Object::String(text) => Some(text.to_string()),
+            Object::Symbol { name, .. } => Some(name.to_string()),
+            Object::String(text) => Some(text.to_string()),
             _ => None,
         },
         _ => None,
@@ -3475,14 +3545,15 @@ fn native_qualify_symbol(vm: &mut Vm, args: &[Value]) -> Result<Value> {
     let value = *args
         .first()
         .ok_or_else(|| Error::exception("syntax", "qualify-symbol expects a symbol"))?;
-    let name = vm
-        .symbol_name(value)
-        .map(str::to_string)
+    let (symbol_namespace, name) = vm
+        .symbol_parts(value)
         .ok_or_else(|| Error::exception("type", "qualify-symbol expects a symbol"))?;
-    match vm.resolve_var(&name) {
+    let symbol_namespace = symbol_namespace.map(str::to_string);
+    match vm.resolve_parts(vm.current_namespace, symbol_namespace.as_deref(), name) {
         Some(var) => {
-            let qualified = format!("{}/{}", vm.var_namespace(var), vm.var_name(var));
-            Ok(vm.alloc_symbol(&qualified))
+            let namespace = vm.var_namespace(var).to_string();
+            let name = vm.var_name(var).to_string();
+            Ok(vm.alloc_symbol_parts(Some(&namespace), &name))
         }
         None => Ok(value),
     }
@@ -3492,14 +3563,16 @@ fn native_resolve_symbol(vm: &mut Vm, args: &[Value]) -> Result<Value> {
     let value = *args
         .first()
         .ok_or_else(|| Error::exception("syntax", "resolve-symbol expects a symbol"))?;
-    let name = vm
-        .symbol_name(value)
-        .map(str::to_string)
+    let (symbol_namespace, name) = vm
+        .symbol_parts(value)
         .ok_or_else(|| Error::exception("type", "resolve-symbol expects a symbol"))?;
-    Ok(match vm.resolve_var(&name) {
-        Some(var) => Value::object(var),
-        None => Value::NIL,
-    })
+    let symbol_namespace = symbol_namespace.map(str::to_string);
+    Ok(
+        match vm.resolve_parts(vm.current_namespace, symbol_namespace.as_deref(), name) {
+            Some(var) => Value::object(var),
+            None => Value::NIL,
+        },
+    )
 }
 
 fn native_with_gensyms(vm: &mut Vm, args: &[Value]) -> Result<Value> {
@@ -3521,7 +3594,7 @@ fn native_with_gensyms(vm: &mut Vm, args: &[Value]) -> Result<Value> {
     let mut pairs = Vec::with_capacity(names.len() * 2);
     for name in &names {
         let text = vm
-            .symbol_name(*name)
+            .unqualified_symbol_name(*name)
             .map(str::to_string)
             .ok_or_else(|| Error::exception("syntax", "with-gensyms names must be symbols"))?;
         let prefix = vm.alloc_string(text);
@@ -3549,15 +3622,9 @@ fn native_defn_private(vm: &mut Vm, args: &[Value]) -> Result<Value> {
 fn native_declare(vm: &mut Vm, args: &[Value]) -> Result<Value> {
     for &arg in args {
         let name = vm
-            .symbol_name(arg)
-            .ok_or_else(|| Error::exception("syntax", "declare expects symbols"))?
+            .unqualified_symbol_name(arg)
+            .ok_or_else(|| Error::exception("syntax", "declare names must be unqualified symbols"))?
             .to_string();
-        if name.contains('/') {
-            return Err(Error::exception(
-                "syntax",
-                "declare names must be unqualified",
-            ));
-        }
         vm.ensure_var(vm.current_namespace, &name);
     }
     Ok(Value::NIL)
@@ -3569,9 +3636,9 @@ fn native_def_private(vm: &mut Vm, args: &[Value]) -> Result<Value> {
         .first()
         .ok_or_else(|| Error::exception("syntax", "def- expects a name"))?;
     let name = vm
-        .symbol_name(name_value)
+        .unqualified_symbol_name(name_value)
         .map(str::to_string)
-        .ok_or_else(|| Error::exception("syntax", "def- name must be a symbol"))?;
+        .ok_or_else(|| Error::exception("syntax", "def- name must be an unqualified symbol"))?;
     let value = *args
         .get(1)
         .ok_or_else(|| Error::exception("syntax", "def- expects a value"))?;
@@ -3585,12 +3652,9 @@ fn define_fn_macro(vm: &mut Vm, args: &[Value], private: bool) -> Result<Value> 
         .first()
         .ok_or_else(|| Error::exception("syntax", "defn expects a name"))?;
     let name = vm
-        .symbol_name(name_value)
+        .unqualified_symbol_name(name_value)
         .map(str::to_string)
-        .ok_or_else(|| Error::exception("syntax", "defn name must be a symbol"))?;
-    if name.contains('/') {
-        return Err(Error::exception("syntax", "defn name must be unqualified"));
-    }
+        .ok_or_else(|| Error::exception("syntax", "defn name must be an unqualified symbol"))?;
     let mut rest = &args[1..];
     let mut doc: Option<Box<str>> = None;
     if let Some(Value::Ref(id)) = rest.first() {
@@ -3847,17 +3911,36 @@ fn native_name(vm: &mut Vm, args: &[Value]) -> Result<Value> {
     if args.len() != 1 {
         return Err(arity_error(1, args.len()));
     }
-    if let Some(value) = vm.try_extension("Showable", "name", args[0], &[])? {
-        return Ok(value);
+    let text = vm
+        .symbol_name(args[0])
+        .or_else(|| vm.keyword_name(args[0]))
+        .map(str::to_string)
+        .ok_or_else(|| {
+            Error::exception(
+                "type",
+                format!(
+                    "name expects a Symbol or Keyword, got {}",
+                    vm.type_name(args[0])
+                ),
+            )
+        })?;
+    Ok(vm.alloc_string(text))
+}
+
+fn native_namespace(vm: &mut Vm, args: &[Value]) -> Result<Value> {
+    if args.len() != 1 {
+        return Err(arity_error(1, args.len()));
     }
-    let text = match args[0] {
+    let namespace = match args[0] {
         Value::Ref(id) => match vm.heap.get(id) {
-            Object::Symbol(name) | Object::Keyword(name) | Object::String(name) => name.to_string(),
+            Object::Symbol { namespace, .. } | Object::Keyword { namespace, .. } => {
+                namespace.as_ref().map(|ns| ns.as_str().to_string())
+            }
             other => {
                 return Err(Error::exception(
-                    "name",
+                    "type",
                     format!(
-                        "name expects a Symbol, Keyword, or String, got {}",
+                        "namespace expects a Symbol or Keyword, got {}",
                         other.kind()
                     ),
                 ))
@@ -3865,15 +3948,18 @@ fn native_name(vm: &mut Vm, args: &[Value]) -> Result<Value> {
         },
         other => {
             return Err(Error::exception(
-                "name",
+                "type",
                 format!(
-                    "name expects a Symbol, Keyword, or String, got {}",
+                    "namespace expects a Symbol or Keyword, got {}",
                     vm.type_name(other)
                 ),
             ))
         }
     };
-    Ok(vm.alloc_string(text))
+    Ok(match namespace {
+        Some(text) => vm.alloc_string(text),
+        None => Value::NIL,
+    })
 }
 
 // ----------------------------------------------------------------------
@@ -3920,7 +4006,7 @@ fn native_ex_kind(vm: &mut Vm, args: &[Value]) -> Result<Value> {
         return Ok(Value::NIL);
     };
     match vm.heap.get(car_id) {
-        Object::Symbol(_) | Object::Keyword(_) => Ok(car),
+        Object::Symbol { .. } | Object::Keyword { .. } => Ok(car),
         _ => Ok(Value::NIL),
     }
 }
@@ -3998,12 +4084,40 @@ fn native_cmp(vm: &mut Vm, args: &[Value]) -> Result<Value> {
 fn name_string(vm: &Vm, value: Value) -> Option<String> {
     match value {
         Value::Ref(id) => match vm.heap.get(id) {
-            Object::Symbol(name) | Object::Keyword(name) | Object::String(name) => {
-                Some(name.to_string())
-            }
+            Object::Symbol { name, .. } | Object::Keyword { name, .. } => Some(name.to_string()),
+            Object::String(name) => Some(name.to_string()),
             _ => None,
         },
         _ => None,
+    }
+}
+
+/// The structured `(namespace, name)` of a constructor argument: parse a
+/// string with the shared grammar, or preserve an existing symbol/keyword.
+pub(crate) fn name_parts(vm: &Vm, value: Value, what: &str) -> Result<(Option<String>, String)> {
+    let error = || {
+        Error::exception(
+            "type",
+            format!("{what} expects a symbol, keyword, or string"),
+        )
+    };
+    match value {
+        Value::Ref(id) => match vm.heap.get(id) {
+            Object::String(text) => {
+                let parsed = crate::naming::parse_qualified(text)
+                    .map_err(|err| Error::exception("cast", err.message()))?;
+                Ok((
+                    parsed.namespace.map(str::to_string),
+                    parsed.name.to_string(),
+                ))
+            }
+            Object::Symbol { namespace, name } | Object::Keyword { namespace, name } => Ok((
+                namespace.as_ref().map(|ns| ns.as_str().to_string()),
+                name.as_str().to_string(),
+            )),
+            _ => Err(error()),
+        },
+        _ => Err(error()),
     }
 }
 
@@ -4012,9 +4126,8 @@ fn native_symbol(vm: &mut Vm, args: &[Value]) -> Result<Value> {
     if args.len() != 1 {
         return Err(arity_error(1, args.len()));
     }
-    let name = name_string(vm, args[0])
-        .ok_or_else(|| Error::exception("name", "symbol expects a symbol, keyword, or string"))?;
-    Ok(vm.alloc_symbol(&name))
+    let (namespace, name) = name_parts(vm, args[0], "symbol")?;
+    Ok(vm.alloc_symbol_parts(namespace.as_deref(), &name))
 }
 
 /// `(keyword x)`: intern a keyword from a symbol/keyword/string.
@@ -4022,9 +4135,8 @@ fn native_keyword(vm: &mut Vm, args: &[Value]) -> Result<Value> {
     if args.len() != 1 {
         return Err(arity_error(1, args.len()));
     }
-    let name = name_string(vm, args[0])
-        .ok_or_else(|| Error::exception("name", "keyword expects a symbol, keyword, or string"))?;
-    Ok(vm.alloc_keyword(&name))
+    let (namespace, name) = name_parts(vm, args[0], "keyword")?;
+    Ok(vm.alloc_keyword_parts(namespace.as_deref(), &name))
 }
 
 /// `(read-string source)`: read exactly one form, rejecting trailing input.
@@ -4052,7 +4164,7 @@ pub(crate) fn apply_require_options(
     let mut index = 0;
     while index < options.len() {
         let option = vm
-            .keyword_name(options[index])
+            .unqualified_keyword_name(options[index])
             .ok_or_else(|| Error::exception("require", "expected a require option keyword"))?
             .to_string();
         let Some(&value) = options.get(index + 1) else {
@@ -5929,6 +6041,99 @@ mod tests {
         let sym = vm.alloc_symbol("s");
         let sym2 = vm.alloc_symbol("s");
         assert_eq!(sym, sym2, "interned symbols are the same object");
+    }
+
+    // ------------------------------------------------------------------
+    // Namespaced symbols and keywords
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn name_and_namespace_expose_structured_components() {
+        assert_eq!(eval_repr("(name 'foo)"), "\"foo\"");
+        assert_eq!(eval_repr("(namespace 'foo)"), "nil");
+        assert_eq!(eval_repr("(name 'ns/foo)"), "\"foo\"");
+        assert_eq!(eval_repr("(namespace 'ns/foo)"), "\"ns\"");
+        assert_eq!(eval_repr("(name :ns/kw)"), "\"kw\"");
+        assert_eq!(eval_repr("(namespace :ns/kw)"), "\"ns\"");
+        // `/` and `ns//` are valid spellings.
+        assert_eq!(eval_repr("(name '/)"), "\"/\"");
+        assert_eq!(eval_repr("(namespace '/)"), "nil");
+        assert_eq!(eval_repr("(name 'ns//)"), "\"/\"");
+        assert_eq!(eval_repr("(namespace 'ns//)"), "\"ns\"");
+    }
+
+    #[test]
+    fn name_and_namespace_reject_other_types() {
+        assert_eq!(eval("(name \"foo\")").unwrap_err().kind(), "type");
+        assert_eq!(eval("(namespace 1)").unwrap_err().kind(), "type");
+    }
+
+    #[test]
+    fn symbols_and_keywords_intern_by_structured_pair() {
+        assert_eq!(eval_repr("(eq 'ns/foo 'ns/foo)"), "true");
+        assert_eq!(eval_repr("(eq 'foo 'ns/foo)"), "false");
+        assert_eq!(eval_repr("(eq 'foo :foo)"), "false");
+        assert_eq!(eval_repr("(eq :ns/kw :ns/kw)"), "true");
+    }
+
+    #[test]
+    fn constructors_parse_and_preserve_components() {
+        assert_eq!(eval_repr("(symbol \"ns/foo\")"), "ns/foo");
+        assert_eq!(eval_repr("(name (symbol \"ns/foo\"))"), "\"foo\"");
+        assert_eq!(eval_repr("(keyword \"ns/foo\")"), ":ns/foo");
+        assert_eq!(eval_repr("(symbol 'ns/foo)"), "ns/foo");
+        assert_eq!(eval_repr("(keyword :ns/foo)"), ":ns/foo");
+        assert_eq!(eval_repr("(symbol \"/\")"), "/");
+        assert_eq!(eval_repr("(keyword \"ns//\")"), ":ns//");
+    }
+
+    #[test]
+    fn malformed_constructor_input_is_a_cast_error() {
+        assert_eq!(eval("(symbol \"/foo\")").unwrap_err().kind(), "cast");
+        assert_eq!(eval("(keyword \"a/b/c\")").unwrap_err().kind(), "cast");
+    }
+
+    #[test]
+    fn name_and_namespace_results_are_ordinary_strings() {
+        assert_eq!(eval_repr("(= (name 'foo) \"foo\")"), "true");
+        assert_eq!(eval_repr("(eq (name 'foo) (name 'foo))"), "false");
+        assert_eq!(
+            eval_repr("(eq (namespace 'ns/foo) (namespace 'ns/foo))"),
+            "false"
+        );
+    }
+
+    #[test]
+    fn qualified_resolution_uses_structured_components() {
+        // A fully-qualified namespace name resolves the local var there.
+        assert_eq!(eval_repr("(langsam.core/car '(1 2))"), "1");
+        // Quoted qualified symbols stay data and are never resolved.
+        assert_eq!(eval_repr("'ns/foo"), "ns/foo");
+    }
+
+    #[test]
+    fn name_accessors_distinguish_qualified_values() {
+        let mut vm = Vm::new();
+        let plain = vm.alloc_symbol("foo");
+        let qualified = vm.alloc_symbol_parts(Some("ns"), "foo");
+        let qualified_keyword = vm.alloc_keyword_parts(Some("ns"), "bar");
+        let plain_keyword = vm.alloc_keyword("bar");
+
+        // Generic accessors return the local component for any qualification.
+        assert_eq!(vm.symbol_name(plain), Some("foo"));
+        assert_eq!(vm.symbol_name(qualified), Some("foo"));
+        assert_eq!(vm.keyword_name(qualified_keyword), Some("bar"));
+        assert_eq!(vm.keyword_name(plain_keyword), Some("bar"));
+
+        // Accessors are kind-specific.
+        assert_eq!(vm.symbol_name(qualified_keyword), None);
+        assert_eq!(vm.keyword_name(qualified), None);
+
+        // The unqualified accessors reject qualified values.
+        assert_eq!(vm.unqualified_symbol_name(plain), Some("foo"));
+        assert_eq!(vm.unqualified_symbol_name(qualified), None);
+        assert_eq!(vm.unqualified_keyword_name(plain_keyword), Some("bar"));
+        assert_eq!(vm.unqualified_keyword_name(qualified_keyword), None);
     }
 
     // ------------------------------------------------------------------

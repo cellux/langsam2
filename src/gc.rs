@@ -148,8 +148,8 @@ mod tests {
     #[test]
     fn interned_symbols_and_keywords_are_permanent_roots() {
         let mut heap = Heap::new();
-        heap.intern_symbol("s");
-        heap.intern_keyword("k");
+        heap.intern_symbol(None, "s");
+        heap.intern_keyword(None, "k");
 
         let stats = collect(&mut heap, &[]);
         assert_eq!(stats.freed, 0);
