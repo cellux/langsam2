@@ -761,10 +761,11 @@
 ;; 11. Type descriptors and records
 ;; ---------------------------------------------------------------------------
 ;;
-;; `deftype` creates a nominal type descriptor with optional fixed fields and a
-;; single parent. Invoking a descriptor (exactly one argument) is `Type/new`:
-;; for a user type it builds a record from a map-like value (or returns an
-;; exact-descriptor instance unchanged); for a built-in it converts.
+;; `deftype` creates a nominal type descriptor with optional fixed
+;; fields and a single parent. Invoking a descriptor for a user type
+;; with exactly one argument builds a record from a map-like value (or
+;; returns an exact-descriptor instance unchanged); for a built-in it
+;; coerces the value to the named type.
 
 (deftype Point [x y])
 (deftype Point3 Point [z])
@@ -775,10 +776,9 @@
 (assert (= (record? Point) false))
 (assert (= (record? (Point {:x 1 :y 2})) true))
 
-;; `isa?` (and its native cousin `type-isa?`) checks a value against a type
-;; descriptor, walking the parent chain. Relating two *descriptors* is done
-;; with an explicit hierarchy (see §16).
-(assert (= (type-isa? (Point3 {:x 1 :y 2 :z 3}) Point) true))
+;; `isa?` checks a value against a type descriptor, walking the parent
+;; chain.
+(assert (= (isa? (Point3 {:x 1 :y 2 :z 3}) Point) true))
 (assert (= (:x (Point3 {:x 1 :y 2 :z 3})) 1))
 (assert (= (:z (Point3 {:x 1 :y 2 :z 3})) 3))
 
