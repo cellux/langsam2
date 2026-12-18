@@ -57,6 +57,9 @@
 (defmacro unless [test & body]
   `(if ,test nil (do ,@body)))
 
+(defmacro comment [& body]
+  nil)
+
 (defmacro cond [& clauses]
   (if (= clauses nil)
       nil

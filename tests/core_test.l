@@ -28,9 +28,9 @@
 ; 1. The reader
 ; ---------------------------------------------------------------------------
 ;
-; Comments start with `;` and run to end of line. There are no `#_` datum
-; comments or `(comment ...)` blocks; a bare symbol such as `comment` is just
-; an unbound symbol.
+; Comments start with `;` and run to end of line. There are no `#_`
+; datum comments. `(comment ...)` is a core macro that expands to
+; `nil`, so its body is read but never evaluated.
 
 ; --- scalars ---------------------------------------------------------------
 
@@ -502,6 +502,15 @@
 (let [x 1 y 2]
   (swap-values x y)
   (assert (= (list x y) '(2 1))))
+
+; `comment` is a macro that expands to `nil`; its arguments are read but never
+; evaluated, so unresolved symbols and side-effecting forms are harmless.
+(assert (= (comment) nil))
+(assert (= (comment (+ 1 2) undefined-symbol) nil))
+(assert (= (macroexpand-1 '(comment (+ 1 2))) nil))
+(let [x 1]
+  (comment (set! x 2) undefined-symbol)
+  (assert (= x 1)))
 
 ; `macroexpand-1` expands one step; `macroexpand` expands fully. Only macro
 ; calls expand.
