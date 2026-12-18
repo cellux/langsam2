@@ -713,6 +713,31 @@
 (assert (= (deref (Once {:value 7})) 7))
 (assert (= (next (Once {:value 7})) nil))
 
+;; `Fib` is an infinite iterator: `deref` yields the current term and `next`
+;; returns a fresh iterator advanced by one term. An `Iterator` need be neither
+;; self-mutating nor finite.
+(deftype Fib [a b])
+(extend-type Fib Iterator
+  (deref [self] (:a self))
+  (next [self] (Fib {:a (:b self) :b (+ (:a self) (:b self))})))
+(assert (= (deref (Fib {:a 0 :b 1})) 0))
+(let [it (next (Fib {:a 0 :b 1}))]
+  (assert (= (deref it) 1))
+  (assert (= (deref (next it)) 1))
+  (assert (= (deref (next (next it))) 2)))
+
+;; Read the first `n` terms by `each`-ing over `(range n)`, reading the current
+;; term and advancing the iterator. `set!` rebinds the captured locals.
+(defn fibs [n]
+  (let [it (Fib {:a 0 :b 1})
+        acc nil]
+    (each (fn [_]
+            (set! acc (cons (deref it) acc))
+            (set! it (next it)))
+          (range n))
+    (reverse acc)))
+(assert (= (fibs 10) '(0 1 1 2 3 5 8 13 21 34)))
+
 ;; ---------------------------------------------------------------------------
 ;; 11. Type descriptors and records
 ;; ---------------------------------------------------------------------------
