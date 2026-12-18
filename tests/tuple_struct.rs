@@ -70,7 +70,7 @@ fn tuples_are_immutable() {
     assert_eq!(kind("(put! [1 2] 0 9)"), "put");
     assert_eq!(kind("(del! [1 2] 0)"), "del");
     assert_eq!(kind("(gep [1 2] 0)"), "gep");
-    assert_eq!(kind("(set! (slice [1 2] 0 1) 0)"), "set");
+    assert_eq!(kind("(set-ref! (slice [1 2] 0 1) 0)"), "set-ref");
 }
 
 #[test]

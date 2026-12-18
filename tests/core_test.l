@@ -426,18 +426,37 @@
 (assert (= (buffer 1 2 3) (buffer 1 2 3)))
 
 ;; References: `gep` returns a mutable reference into a map entry or vector
-;; slot. `deref` (or `@`) reads it; `set-ref!` writes through it, and
-;; `swap!`/`inc!`/`dec!` update it by function application.
+;; slot. `deref` (or `@`) reads it; `set-ref!` writes through it, and the
+;; `swap-ref!`/`inc-ref!`/`dec-ref!` family updates it by function application.
 (let [m @{:a 1}]
   (set-ref! (gep m :a) 42)
   (assert (= (:a m) 42)))
 (let [m @{:a 1}]
-  (swap! (gep m :a) + 5)
+  (swap-ref! (gep m :a) + 5)
   (assert (= (:a m) 6))
-  (inc! (gep m :a))
+  (inc-ref! (gep m :a))
   (assert (= (:a m) 7))
-  (dec! (gep m :a))
+  (dec-ref! (gep m :a))
   (assert (= (:a m) 6)))
+
+;; The `!` family rebinds a binding only; the `-ref!` family writes through a
+;; `Reference` only. They do not fall back to each other, so `set!`/`swap!`/
+;; `inc!`/`dec!` require a symbol target, and a `Reference` is updated with the
+;; matching `-ref!` name (`inc-ref!` here, not `inc!`).
+(let [n 5]
+  (inc! n)
+  (assert (= n 6))
+  (dec! n)
+  (assert (= n 5))
+  (swap! n + 10)
+  (assert (= n 15)))
+(let [m @{:a 1} r (gep m :a)]
+  (inc-ref! r)
+  (assert (= (:a m) 2))
+  (swap-ref! r + 8)
+  (assert (= (:a m) 10))
+  (dec-ref! r)
+  (assert (= (:a m) 9)))
 
 ;; Iteration uses an explicit iterator: `iter` returns an iterator (or nil when
 ;; empty), `deref` reads the current element, and `next` advances.

@@ -619,8 +619,11 @@ impl Vm {
         self.define_native("hash", native_hash);
         self.define_native("format", native_format);
         self.define_native_macro("swap!", native_swap);
+        self.define_native_macro("swap-ref!", native_swap_ref);
         self.define_native_macro("inc!", native_inc);
+        self.define_native_macro("inc-ref!", native_inc_ref);
         self.define_native_macro("dec!", native_dec);
+        self.define_native_macro("dec-ref!", native_dec_ref);
         // First-class arithmetic/comparison (D6); the compiler still emits
         // specialized opcodes for these in operator position.
         self.define_native("+", native_add);
@@ -1570,9 +1573,9 @@ impl Vm {
     fn reference_set(&mut self, reference: Value, value: Value) -> Result<Value> {
         let Value::Ref(id) = reference else {
             return Err(Error::exception(
-                "set",
+                "set-ref",
                 format!(
-                    "set! expects a Reference, got {}",
+                    "set-ref! expects a Reference, got {}",
                     self.type_name(reference)
                 ),
             ));
@@ -1581,8 +1584,8 @@ impl Vm {
             Object::Reference { collection, key } => (*collection, *key),
             other => {
                 return Err(Error::exception(
-                    "set",
-                    format!("set! expects a Reference, got {}", other.kind()),
+                    "set-ref",
+                    format!("set-ref! expects a Reference, got {}", other.kind()),
                 ))
             }
         };
@@ -4419,7 +4422,9 @@ fn build_step_function(vm: &mut Vm, op: &str, delta: i64) -> Value {
     build_call(vm, "fn", &[params, body])
 }
 
-fn native_swap(vm: &mut Vm, args: &[Value]) -> Result<Value> {
+/// `(swap-ref! target f & args)`: evaluate `target` once to a `Reference` and
+/// set it to `(f (deref target) args...)`.
+fn native_swap_ref(vm: &mut Vm, args: &[Value]) -> Result<Value> {
     if args.len() < 2 {
         return Err(arity_error_min(2, args.len()));
     }
@@ -4437,20 +4442,74 @@ fn native_swap(vm: &mut Vm, args: &[Value]) -> Result<Value> {
     Ok(build_call(vm, "let", &[binding, set_ref]))
 }
 
+/// `(swap! sym f & args)`: rebind the binding `sym` to `(f sym args...)`. The
+/// target must be a symbol; use `swap-ref!` to write through a `Reference`.
+fn native_swap(vm: &mut Vm, args: &[Value]) -> Result<Value> {
+    if args.len() < 2 {
+        return Err(arity_error_min(2, args.len()));
+    }
+    let place = args[0];
+    if vm.symbol_parts(place).is_none() {
+        return Err(Error::exception(
+            "syntax",
+            "swap! target must be a binding symbol; use swap-ref! to write through a Reference",
+        ));
+    }
+    let function = args[1];
+    let extra = &args[2..];
+    let mut call_args = Vec::with_capacity(1 + extra.len());
+    call_args.push(place);
+    call_args.extend_from_slice(extra);
+    let new_value = build_call_with_head(vm, function, &call_args);
+    Ok(build_call(vm, "set!", &[place, new_value]))
+}
+
+/// `(inc! sym)`: `swap!` with `+ 1`.
 fn native_inc(vm: &mut Vm, args: &[Value]) -> Result<Value> {
     if args.len() != 1 {
         return Err(arity_error(1, args.len()));
+    }
+    if vm.symbol_parts(args[0]).is_none() {
+        return Err(Error::exception(
+            "syntax",
+            "inc! target must be a binding symbol; use inc-ref! to update a Reference",
+        ));
     }
     let function = build_step_function(vm, "+", 1);
     Ok(build_call(vm, "swap!", &[args[0], function]))
 }
 
+/// `(inc-ref! target)`: `swap-ref!` with `+ 1`.
+fn native_inc_ref(vm: &mut Vm, args: &[Value]) -> Result<Value> {
+    if args.len() != 1 {
+        return Err(arity_error(1, args.len()));
+    }
+    let function = build_step_function(vm, "+", 1);
+    Ok(build_call(vm, "swap-ref!", &[args[0], function]))
+}
+
+/// `(dec! sym)`: `swap!` with `- 1`.
 fn native_dec(vm: &mut Vm, args: &[Value]) -> Result<Value> {
     if args.len() != 1 {
         return Err(arity_error(1, args.len()));
     }
+    if vm.symbol_parts(args[0]).is_none() {
+        return Err(Error::exception(
+            "syntax",
+            "dec! target must be a binding symbol; use dec-ref! to update a Reference",
+        ));
+    }
     let function = build_step_function(vm, "-", 1);
     Ok(build_call(vm, "swap!", &[args[0], function]))
+}
+
+/// `(dec-ref! target)`: `swap-ref!` with `- 1`.
+fn native_dec_ref(vm: &mut Vm, args: &[Value]) -> Result<Value> {
+    if args.len() != 1 {
+        return Err(arity_error(1, args.len()));
+    }
+    let function = build_step_function(vm, "-", 1);
+    Ok(build_call(vm, "swap-ref!", &[args[0], function]))
 }
 
 fn fold_arith(vm: &mut Vm, op: OpCode, args: &[Value], identity: Value) -> Result<Value> {
@@ -5150,9 +5209,16 @@ mod tests {
             "(format)",
             "(swap!)",
             "(swap! r)",
+            "(swap-ref!)",
+            "(swap-ref! r)",
             "(inc!)",
             "(inc! a b)",
+            "(inc-ref!)",
+            "(inc-ref! a b)",
             "(dec!)",
+            "(dec! a b)",
+            "(dec-ref!)",
+            "(dec-ref! a b)",
             "(when-let)",
             "(while-let)",
             "(when-match)",
@@ -5650,12 +5716,73 @@ mod tests {
 
     #[test]
     fn gep_and_swap() {
-        let source = "(let [m @{:a 1} r (gep m :a)] (do (swap! r (fn [v] (+ v 10))) (get m :a)))";
+        let source =
+            "(let [m @{:a 1} r (gep m :a)] (do (swap-ref! r (fn [v] (+ v 10))) (get m :a)))";
         assert_eq!(eval_ok(source), Value::int(11));
-        let source = "(let [m @{:a 1} r (gep m :a)] (do (inc! r) (get m :a)))";
+        let source = "(let [m @{:a 1} r (gep m :a)] (do (inc-ref! r) (get m :a)))";
         assert_eq!(eval_ok(source), Value::int(2));
         assert_eq!(eval_ok("(let [m @{:a 1}] (gep m :b))"), Value::NIL);
         assert_eq!(eval_ok("(let [m @{:a 1} r (gep m :a)] @r)"), Value::int(1));
+    }
+
+    #[test]
+    fn swap_family_separates_binding_and_reference() {
+        // The `!` family rebinds a binding.
+        assert_eq!(eval_ok("(let [n 5] (do (inc! n) n))"), Value::int(6));
+        assert_eq!(eval_ok("(let [n 5] (do (dec! n) n))"), Value::int(4));
+        assert_eq!(eval_ok("(let [n 5] (do (swap! n + 3) n))"), Value::int(8));
+        // The `-ref!` family writes through a `Reference`.
+        assert_eq!(
+            eval_ok("(let [m @{:a 1} r (gep m :a)] (do (inc-ref! r) (:a m)))"),
+            Value::int(2)
+        );
+        assert_eq!(
+            eval_ok("(let [m @{:a 1} r (gep m :a)] (do (swap-ref! r + 8) (:a m)))"),
+            Value::int(9)
+        );
+        assert_eq!(
+            eval_ok("(let [m @{:a 1} r (gep m :a)] (do (dec-ref! r) (:a m)))"),
+            Value::int(0)
+        );
+        assert_eq!(
+            eval_ok("(let [m @{:a 1}] (do (inc-ref! (gep m :a)) (:a m)))"),
+            Value::int(2)
+        );
+        // No automatic fallback: a non-symbol target is a `syntax` error.
+        assert_eq!(
+            eval("(let [m @{:a 1}] (inc! (gep m :a)))")
+                .unwrap_err()
+                .kind(),
+            "syntax"
+        );
+        assert_eq!(
+            eval("(let [m @{:a 1}] (dec! (gep m :a)))")
+                .unwrap_err()
+                .kind(),
+            "syntax"
+        );
+        assert_eq!(
+            eval("(let [m @{:a 1}] (swap! (gep m :a) + 1))")
+                .unwrap_err()
+                .kind(),
+            "syntax"
+        );
+        assert_eq!(
+            eval("(let [m @{:a 1}] (set! (gep m :a) 1))")
+                .unwrap_err()
+                .kind(),
+            "syntax"
+        );
+        // `inc!` on a symbol holding a `Reference` rebinds the symbol (and `+`
+        // has no implementation for a `Reference`) instead of mutating through.
+        assert_eq!(
+            eval("(let [r (gep @{:a 1} :a)] (inc! r))")
+                .unwrap_err()
+                .kind(),
+            "protocol"
+        );
+        // `set-ref!` requires a `Reference`.
+        assert_eq!(eval("(set-ref! 5 1)").unwrap_err().kind(), "set-ref");
     }
 
     #[test]

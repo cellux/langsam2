@@ -500,6 +500,12 @@ it), `if`, `do`, `let`, `while`, `def`, `fn`, `defmacro`, `set!`, `try`, `ns`.
 C). `swap!`/`inc!`/`dec!` are **macros** over `set!`/`deref`. `throw`, `eval`,
 `require`, `gc`, `read-string` are **native functions**, not special forms.
 
+> *Superseded (20261218):* the `swap!`/`inc!`/`dec!` family now mirrors
+> `set!`/`set-ref!`. The bare forms infer the location from the target (a symbol
+> rebinds the binding, anything else is a `Reference`) and
+> `swap-ref!`/`inc-ref!`/`dec-ref!` force reference semantics. See
+> `docs/20261218-inc-dec-ref/`.
+
 ### Core native functions (Rust, always present)
 
 - Arithmetic/comparison: `+ - * / mod`, `= not= < <= > >=`, `cmp`, `eq`.
@@ -1117,9 +1123,15 @@ required before P7).
    `gep` returns a `Reference` (or `nil` when missing). `swap!` evaluates its
    target once to a reference, reads it with `deref`, applies the function, and
    writes the result back via `set-ref`.
+   - *Superseded (20261218):* `set!` is binding-only. A non-symbol target is a
+     `syntax` error; write through a `Reference` with `set-ref!`.
 5. **`swap!`/`inc!`/`dec!` are native macros** over the internal `set-ref` and
    `deref` natives (D6), not special forms. They operate on references; use
    `set!` to rebind a plain binding.
+   - *Superseded (20261218):* the `!` forms and the `-ref!` forms are strictly
+     separate. `set!`/`swap!`/`inc!`/`dec!` rebind a binding (symbol target);
+     `set-ref!`/`swap-ref!`/`inc-ref!`/`dec-ref!` write through a `Reference`.
+     There is no automatic fallback. See `docs/20261218-inc-dec-ref/`.
 6. **Arithmetic and comparison are also first-class core natives** (`+ - * /
    mod = not= < <= > >= not`), registered in `langsam.core`, so `apply` and
    higher-order use work; the compiler still emits specialized opcodes when they

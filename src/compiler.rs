@@ -1595,34 +1595,34 @@ impl<'v> Compiler<'v> {
             return Err(syntax("set! expects a target and a value"));
         }
         let target = args[0];
-        if let Some((namespace, name)) = self.vm.symbol_parts(target) {
-            let namespace = namespace.map(str::to_string);
-            let name = name.to_string();
-            let reference = self.resolve_name(namespace.as_deref(), &name)?;
-            self.compile_expr_into(args[1], dst)?;
-            match reference {
-                NameRef::Local(register) => {
-                    if register != dst {
-                        self.emit(OpCode::Move, register as u8, dst as u8, 0);
-                    }
-                }
-                NameRef::Upvalue(index) => {
-                    self.emit(OpCode::SetUpval, dst as u8, index as u8, 0);
-                }
-                NameRef::Var(var) => {
-                    let index = self.add_constant(Value::object(var));
-                    self.emit(
-                        OpCode::SetVar,
-                        dst as u8,
-                        (index & 0xFF) as u8,
-                        (index >> 8) as u8,
-                    );
+        let (namespace, name) = match self.vm.symbol_parts(target) {
+            Some((namespace, name)) => (namespace.map(str::to_string), name.to_string()),
+            None => return Err(syntax(
+                "set! target must be a binding symbol; use set-ref! to write through a Reference",
+            )),
+        };
+        let reference = self.resolve_name(namespace.as_deref(), &name)?;
+        self.compile_expr_into(args[1], dst)?;
+        match reference {
+            NameRef::Local(register) => {
+                if register != dst {
+                    self.emit(OpCode::Move, register as u8, dst as u8, 0);
                 }
             }
-            return Ok(());
+            NameRef::Upvalue(index) => {
+                self.emit(OpCode::SetUpval, dst as u8, index as u8, 0);
+            }
+            NameRef::Var(var) => {
+                let index = self.add_constant(Value::object(var));
+                self.emit(
+                    OpCode::SetVar,
+                    dst as u8,
+                    (index & 0xFF) as u8,
+                    (index >> 8) as u8,
+                );
+            }
         }
-        let form = self.build_call_form("set-ref!", &[target, args[1]]);
-        self.compile_expr_into(form, dst)
+        Ok(())
     }
 
     // ------------------------------------------------------------------
@@ -1915,26 +1915,6 @@ impl<'v> Compiler<'v> {
 
     fn patch_handler_target(&mut self, index: usize, target: u32) {
         self.func_mut().handlers[index].target = target;
-    }
-
-    fn build_list_form(&mut self, items: &[Value]) -> Value {
-        let mut result = Value::NIL;
-        for item in items.iter().rev() {
-            result = self.vm.alloc_cons(*item, result);
-        }
-        result
-    }
-
-    fn build_call_with_head(&mut self, head: Value, args: &[Value]) -> Value {
-        let mut items = Vec::with_capacity(args.len() + 1);
-        items.push(head);
-        items.extend_from_slice(args);
-        self.build_list_form(&items)
-    }
-
-    fn build_call_form(&mut self, name: &str, args: &[Value]) -> Value {
-        let head = self.vm.alloc_symbol(name);
-        self.build_call_with_head(head, args)
     }
 
     // ------------------------------------------------------------------

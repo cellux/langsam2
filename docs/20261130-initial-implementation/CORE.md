@@ -341,15 +341,19 @@ base vector and vice versa, and slicing a slice keeps the same base.
 
 ### Mutation
 
-| Form | Meaning |
-|---|---|
-| `(set! sym value)` | Rebind a local, upvalue, or Var. |
-| `(set! expr value)` | Evaluate `expr` to a `Reference` and write `value` through it. |
-| `(swap! expr f & args)` | Evaluate `expr` once to a `Reference`, set it to `(f (deref expr) args...)`, and return the new value. |
-| `(inc! expr)` / `(dec! expr)` | `swap!` with `+ 1` / `- 1`. |
+The two columns are strictly separate: the bare `!` forms rebind a **binding**
+(their target must be a symbol — a local, upvalue, or Var), and the `-ref!`
+forms write through a **`Reference`** (their target is evaluated and must be a
+`Reference`, e.g. a `gep` result). There is no automatic fallback between them,
+so a reference held in a local or Var is updated with `inc-ref!`, not `inc!`,
+and a non-symbol target to a bare form is a `syntax` error naming the `-ref!`
+form to use.
 
-`swap!`/`inc!`/`dec!` are macros over `set-ref!`/`deref`; they operate on
-references. To rebind a plain binding use `set!`.
+| Binding (symbol target) | Reference (`gep` target) |
+|---|---|
+| `(set! sym value)` | `(set-ref! ref value)` |
+| `(swap! sym f & args)` → `(f sym args...)` | `(swap-ref! ref f & args)` → `(f (deref ref) args...)` |
+| `(inc! sym)` / `(dec! sym)` | `(inc-ref! ref)` / `(dec-ref! ref)` |
 
 ### Iteration
 
