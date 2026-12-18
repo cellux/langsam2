@@ -1352,3 +1352,8 @@ work resumes.
    materializes `Vector`/`Map`/`Buffer`/`Cons` and returns other values as-is.
    The spec materializes a slice with `(Vector (map ...))` when it needs a
    `Vector`.
+   - *Superseded (20261218):* the materialisation idiom is no longer needed.
+     `Vector`/`Tuple` now accept any iterable (including a `VectorSlice`), so
+     `(Vector (slice ...))` suffices. See
+     `docs/20261218-iterable-splicing/`. (`copy` of a `VectorSlice` still
+     returns the view unchanged.)

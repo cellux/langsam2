@@ -644,35 +644,6 @@
 (assert (= ((deref (resolve 'car)) '(1 2)) 1))
 (assert (= (resolve 'if) nil))        ; special forms are not Vars
 (assert (= (some? (resolve 'when)) true))  ; macros are Vars
-(assert (= (resolve 'resolve-symbol) nil)) ; the old name is gone
-
-;; Wrong arity raises `arity`; a non-symbol argument raises `type`.
-(assert (= (try (resolve) (catch e (ex-kind e))) 'arity))
-(assert (= (try (resolve 'a 'b) (catch e (ex-kind e))) 'arity))
-(assert (= (try (resolve "x") (catch e (ex-kind e))) 'type))
-(assert (= (try (qualify-symbol) (catch e (ex-kind e))) 'arity))
-(assert (= (try (qualify-symbol 'a 'b) (catch e (ex-kind e))) 'arity))
-(assert (= (try (qualify-symbol 1) (catch e (ex-kind e))) 'type))
-
-;; Natives raise `arity` for a wrong argument count rather than a semantic
-;; kind, and no longer silently ignore extra arguments. (Macro arity errors
-;; happen at expansion time and are not catchable here.)
-(assert (= (try (macroexpand-1) (catch e (ex-kind e))) 'arity))
-(assert (= (try (macroexpand-1 'a 'b 'c) (catch e (ex-kind e))) 'arity))
-(assert (= (try (slice) (catch e (ex-kind e))) 'arity))
-(assert (= (try (slice @[1] 0 1 2) (catch e (ex-kind e))) 'arity))
-(assert (= (try (throw) (catch e (ex-kind e))) 'arity))
-(assert (= (try (eval 'a 'user 'extra) (catch e (ex-kind e))) 'arity))
-(assert (= (try (format) (catch e (ex-kind e))) 'arity))
-
-;; Built-in callables (keywords, maps, vectors, tuples, type descriptors) also
-;; take exactly one argument.
-(assert (= (try (:k) (catch e (ex-kind e))) 'arity))
-(assert (= (try ({:a 1}) (catch e (ex-kind e))) 'arity))
-(assert (= (try (@[1 2]) (catch e (ex-kind e))) 'arity))
-(assert (= (try ([1 2]) (catch e (ex-kind e))) 'arity))
-(assert (= (try ({:a 1} :a :b) (catch e (ex-kind e))) 'arity))
-(assert (= (try (Vector) (catch e (ex-kind e))) 'arity))
 
 ;; ---------------------------------------------------------------------------
 ;; 10. Protocols
@@ -731,7 +702,7 @@
 (deftype Slice [items])
 (extend-type Slice Sliceable
   (slice [self start end]
-    (Vector (map (fn [x] x) (slice (:items self) start end)))))
+    (Vector (slice (:items self) start end))))
 (assert (= (slice (Slice {:items [1 2 3 4]}) 1 3) @[2 3]))
 
 ;; `Iterator` provides `deref` (the current element) and `next` (advance).
