@@ -610,8 +610,12 @@ impl Vm {
         self.define_native("next", native_next);
         self.define_native("repr", native_repr);
         self.define_native("str", native_str);
-        self.define_native("name", native_name);
-        self.define_native("namespace", native_namespace);
+        self.define_native("symbol-name", native_symbol_name);
+        self.define_native("symbol-namespace", native_symbol_namespace);
+        self.define_native("symbol-parts", native_symbol_parts);
+        self.define_native("keyword-name", native_keyword_name);
+        self.define_native("keyword-namespace", native_keyword_namespace);
+        self.define_native("keyword-parts", native_keyword_parts);
         self.define_native("hash", native_hash);
         self.define_native("format", native_format);
         self.define_native_macro("swap!", native_swap);
@@ -2050,23 +2054,9 @@ impl Vm {
         }
     }
 
-    /// The local name of a symbol, qualified or not. Use [`Self::symbol_parts`]
-    /// when the namespace component matters, or
-    /// [`Self::unqualified_symbol_name`] to require an unqualified symbol.
-    pub(crate) fn symbol_name(&self, value: Value) -> Option<&str> {
-        self.symbol_parts(value).map(|(_, name)| name)
-    }
-
-    /// The local name of a keyword, qualified or not. Use
-    /// [`Self::keyword_parts`] when the namespace component matters, or
-    /// [`Self::unqualified_keyword_name`] to require an unqualified keyword.
-    pub(crate) fn keyword_name(&self, value: Value) -> Option<&str> {
-        self.keyword_parts(value).map(|(_, name)| name)
-    }
-
     /// The local name of an *unqualified* symbol, or `None` if it is qualified
-    /// or not a symbol. Use [`Self::symbol_name`]/[`Self::symbol_parts`] for a
-    /// qualified symbol.
+    /// or not a symbol. Use [`Self::symbol_parts`] for a qualified symbol's
+    /// local name and namespace components.
     pub(crate) fn unqualified_symbol_name(&self, value: Value) -> Option<&str> {
         match self.symbol_parts(value) {
             Some((None, name)) => Some(name),
@@ -2075,8 +2065,8 @@ impl Vm {
     }
 
     /// The local name of an *unqualified* keyword, or `None` if it is qualified
-    /// or not a keyword. Use [`Self::keyword_name`]/[`Self::keyword_parts`] for
-    /// a qualified keyword.
+    /// or not a keyword. Use [`Self::keyword_parts`] for a qualified keyword's
+    /// local name and namespace components.
     pub(crate) fn unqualified_keyword_name(&self, value: Value) -> Option<&str> {
         match self.keyword_parts(value) {
             Some((None, name)) => Some(name),
@@ -3474,7 +3464,7 @@ pub(crate) fn build_list(vm: &mut Vm, items: &[Value]) -> Value {
     result
 }
 
-/// Build `(name args...)`.
+/// Build `(callee args...)`.
 pub(crate) fn build_call(vm: &mut Vm, name: &str, args: &[Value]) -> Value {
     let head = vm.alloc_symbol(name);
     let mut items = Vec::with_capacity(args.len() + 1);
@@ -3907,59 +3897,98 @@ fn native_str(vm: &mut Vm, args: &[Value]) -> Result<Value> {
     Ok(vm.alloc_string(out))
 }
 
-fn native_name(vm: &mut Vm, args: &[Value]) -> Result<Value> {
+/// The `(namespace, name)` components a symbol accessor requires.
+fn symbol_components<'a>(
+    vm: &'a Vm,
+    args: &[Value],
+    what: &str,
+) -> Result<(Option<&'a str>, &'a str)> {
     if args.len() != 1 {
         return Err(arity_error(1, args.len()));
     }
-    let text = vm
-        .symbol_name(args[0])
-        .or_else(|| vm.keyword_name(args[0]))
-        .map(str::to_string)
-        .ok_or_else(|| {
-            Error::exception(
-                "type",
-                format!(
-                    "name expects a Symbol or Keyword, got {}",
-                    vm.type_name(args[0])
-                ),
-            )
-        })?;
-    Ok(vm.alloc_string(text))
+    vm.symbol_parts(args[0]).ok_or_else(|| {
+        Error::exception(
+            "type",
+            format!("{what} expects a Symbol, got {}", vm.type_name(args[0])),
+        )
+    })
 }
 
-fn native_namespace(vm: &mut Vm, args: &[Value]) -> Result<Value> {
+/// The `(namespace, name)` components a keyword accessor requires.
+fn keyword_components<'a>(
+    vm: &'a Vm,
+    args: &[Value],
+    what: &str,
+) -> Result<(Option<&'a str>, &'a str)> {
     if args.len() != 1 {
         return Err(arity_error(1, args.len()));
     }
-    let namespace = match args[0] {
-        Value::Ref(id) => match vm.heap.get(id) {
-            Object::Symbol { namespace, .. } | Object::Keyword { namespace, .. } => {
-                namespace.as_ref().map(|ns| ns.as_str().to_string())
-            }
-            other => {
-                return Err(Error::exception(
-                    "type",
-                    format!(
-                        "namespace expects a Symbol or Keyword, got {}",
-                        other.kind()
-                    ),
-                ))
-            }
-        },
-        other => {
-            return Err(Error::exception(
-                "type",
-                format!(
-                    "namespace expects a Symbol or Keyword, got {}",
-                    vm.type_name(other)
-                ),
-            ))
-        }
+    vm.keyword_parts(args[0]).ok_or_else(|| {
+        Error::exception(
+            "type",
+            format!("{what} expects a Keyword, got {}", vm.type_name(args[0])),
+        )
+    })
+}
+
+/// Build the immutable `[namespace name]` tuple shared by the parts accessors.
+fn alloc_parts_tuple(vm: &mut Vm, namespace: Option<String>, name: String) -> Value {
+    let namespace = match namespace {
+        Some(text) => vm.alloc_string(text),
+        None => Value::NIL,
     };
+    let name = vm.alloc_string(name);
+    vm.alloc_tuple(vec![namespace, name])
+}
+
+/// `(symbol-name s)`: the local component of a symbol as an ordinary string.
+fn native_symbol_name(vm: &mut Vm, args: &[Value]) -> Result<Value> {
+    let (_, name) = symbol_components(vm, args, "symbol-name")?;
+    let name = name.to_string();
+    Ok(vm.alloc_string(name))
+}
+
+/// `(symbol-namespace s)`: the written namespace of a symbol, or `nil`.
+fn native_symbol_namespace(vm: &mut Vm, args: &[Value]) -> Result<Value> {
+    let (namespace, _) = symbol_components(vm, args, "symbol-namespace")?;
+    let namespace = namespace.map(str::to_string);
     Ok(match namespace {
         Some(text) => vm.alloc_string(text),
         None => Value::NIL,
     })
+}
+
+/// `(symbol-parts s)`: an immutable `[namespace name]` tuple.
+fn native_symbol_parts(vm: &mut Vm, args: &[Value]) -> Result<Value> {
+    let (namespace, name) = symbol_components(vm, args, "symbol-parts")?;
+    let namespace = namespace.map(str::to_string);
+    let name = name.to_string();
+    Ok(alloc_parts_tuple(vm, namespace, name))
+}
+
+/// `(keyword-name k)`: the local component of a keyword as an ordinary string.
+fn native_keyword_name(vm: &mut Vm, args: &[Value]) -> Result<Value> {
+    let (_, name) = keyword_components(vm, args, "keyword-name")?;
+    let name = name.to_string();
+    Ok(vm.alloc_string(name))
+}
+
+/// `(keyword-namespace k)`: the written namespace of a keyword, or `nil`.
+fn native_keyword_namespace(vm: &mut Vm, args: &[Value]) -> Result<Value> {
+    let (namespace, _) = keyword_components(vm, args, "keyword-namespace")?;
+    let namespace = namespace.map(str::to_string);
+    Ok(match namespace {
+        Some(text) => vm.alloc_string(text),
+        None => Value::NIL,
+    })
+}
+
+/// `(keyword-parts k)`: an immutable `[namespace name]` tuple.
+fn native_keyword_parts(vm: &mut Vm, args: &[Value]) -> Result<Value> {
+    let (namespace, name) = keyword_components(vm, args, "keyword-parts")?;
+    let namespace = namespace.map(str::to_string);
+    let name = name.to_string();
+    Ok(alloc_parts_tuple(vm, namespace, name))
 }
 
 // ----------------------------------------------------------------------
@@ -6048,24 +6077,50 @@ mod tests {
     // ------------------------------------------------------------------
 
     #[test]
-    fn name_and_namespace_expose_structured_components() {
-        assert_eq!(eval_repr("(name 'foo)"), "\"foo\"");
-        assert_eq!(eval_repr("(namespace 'foo)"), "nil");
-        assert_eq!(eval_repr("(name 'ns/foo)"), "\"foo\"");
-        assert_eq!(eval_repr("(namespace 'ns/foo)"), "\"ns\"");
-        assert_eq!(eval_repr("(name :ns/kw)"), "\"kw\"");
-        assert_eq!(eval_repr("(namespace :ns/kw)"), "\"ns\"");
+    fn symbol_and_keyword_accessors_expose_components() {
+        assert_eq!(eval_repr("(symbol-name 'foo)"), "\"foo\"");
+        assert_eq!(eval_repr("(symbol-namespace 'foo)"), "nil");
+        assert_eq!(eval_repr("(symbol-name 'ns/foo)"), "\"foo\"");
+        assert_eq!(eval_repr("(symbol-namespace 'ns/foo)"), "\"ns\"");
+        assert_eq!(eval_repr("(keyword-name :ns/kw)"), "\"kw\"");
+        assert_eq!(eval_repr("(keyword-namespace :ns/kw)"), "\"ns\"");
+        assert_eq!(eval_repr("(keyword-namespace :key)"), "nil");
         // `/` and `ns//` are valid spellings.
-        assert_eq!(eval_repr("(name '/)"), "\"/\"");
-        assert_eq!(eval_repr("(namespace '/)"), "nil");
-        assert_eq!(eval_repr("(name 'ns//)"), "\"/\"");
-        assert_eq!(eval_repr("(namespace 'ns//)"), "\"ns\"");
+        assert_eq!(eval_repr("(symbol-name '/)"), "\"/\"");
+        assert_eq!(eval_repr("(symbol-namespace '/)"), "nil");
+        assert_eq!(eval_repr("(symbol-name 'ns//)"), "\"/\"");
+        assert_eq!(eval_repr("(symbol-namespace 'ns//)"), "\"ns\"");
+        assert_eq!(eval_repr("(keyword-name :/)"), "\"/\"");
+        assert_eq!(eval_repr("(keyword-namespace :ns//)"), "\"ns\"");
     }
 
     #[test]
-    fn name_and_namespace_reject_other_types() {
-        assert_eq!(eval("(name \"foo\")").unwrap_err().kind(), "type");
-        assert_eq!(eval("(namespace 1)").unwrap_err().kind(), "type");
+    fn parts_accessors_return_immutable_tuples() {
+        assert_eq!(eval_repr("(symbol-parts 'ns/foo)"), "[\"ns\" \"foo\"]");
+        assert_eq!(eval_repr("(symbol-parts 'foo)"), "[nil \"foo\"]");
+        assert_eq!(eval_repr("(keyword-parts :ns/kw)"), "[\"ns\" \"kw\"]");
+        assert_eq!(eval_repr("(keyword-parts :kw)"), "[nil \"kw\"]");
+        assert_eq!(eval_repr("(tuple? (symbol-parts 'foo))"), "true");
+        assert_eq!(eval_repr("(tuple? (keyword-parts :foo))"), "true");
+    }
+
+    #[test]
+    fn accessors_reject_other_types_and_wrong_arity() {
+        assert_eq!(eval("(symbol-name :foo)").unwrap_err().kind(), "type");
+        assert_eq!(eval("(keyword-name 'foo)").unwrap_err().kind(), "type");
+        assert_eq!(
+            eval("(symbol-namespace \"ns\")").unwrap_err().kind(),
+            "type"
+        );
+        assert_eq!(eval("(keyword-parts 1)").unwrap_err().kind(), "type");
+        assert_eq!(eval("(symbol-name)").unwrap_err().kind(), "arity");
+        assert_eq!(
+            eval("(keyword-namespace :a :b)").unwrap_err().kind(),
+            "arity"
+        );
+        // The old generic accessors no longer exist.
+        assert_eq!(eval_ok("(resolve-symbol 'name)"), Value::NIL);
+        assert_eq!(eval_ok("(resolve-symbol 'namespace)"), Value::NIL);
     }
 
     #[test]
@@ -6079,7 +6134,7 @@ mod tests {
     #[test]
     fn constructors_parse_and_preserve_components() {
         assert_eq!(eval_repr("(symbol \"ns/foo\")"), "ns/foo");
-        assert_eq!(eval_repr("(name (symbol \"ns/foo\"))"), "\"foo\"");
+        assert_eq!(eval_repr("(symbol-name (symbol \"ns/foo\"))"), "\"foo\"");
         assert_eq!(eval_repr("(keyword \"ns/foo\")"), ":ns/foo");
         assert_eq!(eval_repr("(symbol 'ns/foo)"), "ns/foo");
         assert_eq!(eval_repr("(keyword :ns/foo)"), ":ns/foo");
@@ -6094,11 +6149,14 @@ mod tests {
     }
 
     #[test]
-    fn name_and_namespace_results_are_ordinary_strings() {
-        assert_eq!(eval_repr("(= (name 'foo) \"foo\")"), "true");
-        assert_eq!(eval_repr("(eq (name 'foo) (name 'foo))"), "false");
+    fn accessor_results_are_ordinary_strings() {
+        assert_eq!(eval_repr("(= (symbol-name 'foo) \"foo\")"), "true");
         assert_eq!(
-            eval_repr("(eq (namespace 'ns/foo) (namespace 'ns/foo))"),
+            eval_repr("(eq (symbol-name 'foo) (symbol-name 'foo))"),
+            "false"
+        );
+        assert_eq!(
+            eval_repr("(eq (symbol-namespace 'ns/foo) (symbol-namespace 'ns/foo))"),
             "false"
         );
     }
@@ -6112,22 +6170,25 @@ mod tests {
     }
 
     #[test]
-    fn name_accessors_distinguish_qualified_values() {
+    fn accessors_distinguish_qualified_values() {
         let mut vm = Vm::new();
         let plain = vm.alloc_symbol("foo");
         let qualified = vm.alloc_symbol_parts(Some("ns"), "foo");
         let qualified_keyword = vm.alloc_keyword_parts(Some("ns"), "bar");
         let plain_keyword = vm.alloc_keyword("bar");
 
-        // Generic accessors return the local component for any qualification.
-        assert_eq!(vm.symbol_name(plain), Some("foo"));
-        assert_eq!(vm.symbol_name(qualified), Some("foo"));
-        assert_eq!(vm.keyword_name(qualified_keyword), Some("bar"));
-        assert_eq!(vm.keyword_name(plain_keyword), Some("bar"));
+        // Parts accessors return the local component and written namespace.
+        assert_eq!(vm.symbol_parts(plain), Some((None, "foo")));
+        assert_eq!(vm.symbol_parts(qualified), Some((Some("ns"), "foo")));
+        assert_eq!(
+            vm.keyword_parts(qualified_keyword),
+            Some((Some("ns"), "bar"))
+        );
+        assert_eq!(vm.keyword_parts(plain_keyword), Some((None, "bar")));
 
         // Accessors are kind-specific.
-        assert_eq!(vm.symbol_name(qualified_keyword), None);
-        assert_eq!(vm.keyword_name(qualified), None);
+        assert_eq!(vm.symbol_parts(qualified_keyword), None);
+        assert_eq!(vm.keyword_parts(qualified), None);
 
         // The unqualified accessors reject qualified values.
         assert_eq!(vm.unqualified_symbol_name(plain), Some("foo"));

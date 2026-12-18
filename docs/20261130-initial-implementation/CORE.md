@@ -47,7 +47,7 @@ Only `nil` and `false` are falsey; every other value (including `0`, `0.0`,
 | `(if c t)` / `(if c t e)` | Evaluate `c`; if truthy evaluate `t`, else `e` (or `nil`). |
 | `(do body...)` | Evaluate in order; the last value is the result. |
 | `(while c body...)` | Loop while `c` is truthy; returns `nil`. |
-| `(let [pat expr ...] body...)` | Sequential bindings; each `expr` can see earlier bindings. Patterns may be symbols, literals, vectors, or type heads. |
+| `(let [pat expr ...] body...)` | Sequential bindings; each `expr` can see earlier bindings. Patterns may be symbols, literals, tuples, or type heads. |
 | `(if-let [pat expr ...] then else?)` | Evaluate each `expr`; a falsey value runs `else`; otherwise bind the pattern (a binding failure aborts). |
 | `(if-match [pat expr ...] then else?)` | Like `if-let`, but a pattern match failure runs `else`. |
 | `(def name expr)` | Define/update a Var in the current namespace; returns the value. |
@@ -107,7 +107,7 @@ into a namespace.
 | `(alias alias target)` | Alias a namespace in the current namespace. |
 | `(refer target name...)` | Refer Vars from a namespace into the current namespace. |
 
-A `:require` spec is a bare `module` symbol or a vector
+A `:require` spec is a bare `module` symbol or a tuple
 `[module :as alias :refer [names] :rename {old new}]`. Requiring the same module
 twice returns the cached namespace; a cyclic chain raises kind `require`
 (`cyclic require: a -> b -> a`); an unknown module raises `require`
@@ -219,9 +219,9 @@ A pattern is ordinary data. It is shared by `let`, `fn` parameters, `if-let`,
 
 Rules:
 
-- Vector and quasiquoted patterns consume the value as a sequence (`nil`, a
-  proper list, a vector, or a vector slice). A non-sequence or too few elements
-  fails the match.
+- Tuple and quasiquoted patterns consume the value as a sequence (`nil`, a
+  proper list, a tuple, a vector, or a vector slice). A non-sequence or too few
+  elements fails the match.
 - `&opt` defaults and `:keys` defaults are evaluated in the binding scope and
   can reference earlier bindings in the same pattern.
 - `:keys` uses exact map presence (a present `nil` does not use the default);
@@ -235,7 +235,7 @@ Rules:
 
 ### Function parameters
 
-`fn`/`defn` parameters are a single vector pattern bound against the argument
+`fn`/`defn` parameters are a single tuple pattern bound against the argument
 list:
 
 ```lisp
@@ -245,7 +245,7 @@ list:
 - A function with only required parameters binds them directly to registers
   (no allocation).
 - A function with `&opt`/`&` receives its arguments packed into a list and binds
-  the parameter vector as a pattern; the arity must be in
+  the parameter tuple as a pattern; the arity must be in
   `required..=required+optional` (or `>= required` with `&`).
 
 ### Binding wrappers
@@ -283,11 +283,11 @@ bindings.
 
 - `(unquote e)` (`,e`) evaluates `e`;
 - `(unquote-splicing e)` (`,@e`) splices the elements of sequence `e` into the
-  enclosing list or vector;
+  enclosing list, tuple, or vector;
 - nested `(quasiquote ...)` increases the depth and preserves inner `unquote`s
   as data;
-- lists (including dotted pairs), vectors, and maps are built structurally;
-  other values are quoted.
+- lists (including dotted pairs), tuples, vectors, structs, and maps are built
+  structurally; other values are quoted.
 
 ## Collections and mutation (P8)
 
@@ -313,6 +313,21 @@ bindings.
 `(list x...)`, `(tuple x...)`, and `(vector x...)` build a list, an immutable
 tuple, and a mutable vector from their arguments.
 | `(symbol x)` / `(keyword x)` | Intern a symbol/keyword from a symbol, keyword, or string. |
+
+Symbol and keyword components are exposed by type-specific accessors (the
+generic `name`/`namespace` functions were removed in the 20261218
+`drop-namespace-and-name` milestone). The `-name`/`-namespace` accessors return
+ordinary (non-interned) strings or `nil`; the `-parts` accessors return an
+immutable `[namespace name]` tuple whose namespace slot is a string or `nil`:
+
+| Accessor | Meaning |
+|---|---|
+| `(symbol-name s)` / `(keyword-name k)` | The local component as a string. |
+| `(symbol-namespace s)` / `(keyword-namespace k)` | The written namespace as a string, or `nil`. |
+| `(symbol-parts s)` / `(keyword-parts k)` | An immutable `[namespace name]` tuple. |
+
+Each accepts exactly one argument of its own kind; a mismatch raises a `type`
+error.
 
 Map/struct keys are admissible exactly when hashing succeeds (see “Hashing”
 below): scalars, strings, symbols, keywords, `nil`, tuples, structs, and lists
@@ -405,7 +420,7 @@ implementation:
 Built-in protocols and methods (full table in `D8`): `Equatable`/`equal`,
 `Comparable`/`cmp`, `Arithmetic`/`add sub mul div mod neg`, `Indexable`/`get
 put del contains`, `Sized`/`len`, `Iterable`/`iter`, `Iterator`/`deref next`,
-`Invokable`/`invoke`, `Showable`/`repr str name`, `Sliceable`/`slice`.
+`Invokable`/`invoke`, `Showable`/`repr str`, `Sliceable`/`slice`.
 
 Built-in types use the runtime fast path and are **closed to operation
 overrides**: a built-in operation consults the protocol extension table only

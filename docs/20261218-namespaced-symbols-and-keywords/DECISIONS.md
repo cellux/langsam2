@@ -68,13 +68,20 @@ remains for `require`/`alias`/`refer`/`gensym`/namespace APIs. No generic
 
 ## NS5. `name` and `namespace` semantics
 
-**Status:** accepted
+**Status:** superseded by the 20261218 `drop-namespace-and-name` milestone
 
 `(name x)` accepts only symbols and keywords and returns only the local
 component; any other input raises a `type` error. `(namespace x)` accepts only
 symbols and keywords and returns the written namespace as an ordinary
 (non-interned) string, or `nil` when unqualified. `eq` on two results of either
 function is not promised; `=` is.
+
+*Superseded:* the two generic, mixed-kind accessors `name` and `namespace` are
+removed. Their behavior is split into the type-specific `symbol-name`,
+`symbol-namespace`, `symbol-parts`, `keyword-name`, `keyword-namespace`, and
+`keyword-parts` accessors (see
+`docs/20261218-drop-namespace-and-name/`). The allocation and `=`-vs-`eq`
+semantics are unchanged.
 
 ## NS6. Constructors parse and preserve
 

@@ -83,37 +83,65 @@
 ;
 ; Symbols and keywords carry separate namespace and local-name components. The
 ; stored namespace is the exact text written in source (aliases are not
-; resolved at read time); `name` returns only the local component and
-; `namespace` returns the written namespace or `nil`.
+; resolved at read time). Accessors are type-specific: `symbol-name`/
+; `symbol-namespace` and `keyword-name`/`keyword-namespace` expose the local
+; name and the written namespace, while `symbol-parts`/`keyword-parts` return
+; an immutable `[namespace name]` tuple.
 
-(assert (= (name 'foo) "foo"))
-(assert (= (name 'ns/foo) "foo"))
-(assert (= (namespace 'foo) nil))
-(assert (= (namespace 'ns/foo) "ns"))
-(assert (= (name :ns/kw) "kw"))
-(assert (= (namespace :ns/kw) "ns"))
-(assert (= (namespace :key) nil))
+(assert (= (symbol-name 'foo) "foo"))
+(assert (= (symbol-name 'ns/foo) "foo"))
+(assert (= (symbol-namespace 'foo) nil))
+(assert (= (symbol-namespace 'ns/foo) "ns"))
+(assert (= (keyword-name :ns/kw) "kw"))
+(assert (= (keyword-namespace :ns/kw) "ns"))
+(assert (= (keyword-namespace :key) nil))
 
 ; `/` is a valid unqualified symbol/keyword name; `ns//` qualifies `/`.
-(assert (= (name '/) "/"))
-(assert (= (namespace '/) nil))
-(assert (= (name :/) "/"))
-(assert (= (name 'ns//) "/"))
-(assert (= (namespace 'ns//) "ns"))
-(assert (= (name :ns//) "/"))
+(assert (= (symbol-name '/) "/"))
+(assert (= (symbol-namespace '/) nil))
+(assert (= (keyword-name :/) "/"))
+(assert (= (symbol-name 'ns//) "/"))
+(assert (= (symbol-namespace 'ns//) "ns"))
+(assert (= (keyword-name :ns//) "/"))
+(assert (= (keyword-namespace :ns//) "ns"))
 
-; `name` rejects strings; `namespace` accepts only symbols and keywords.
-(assert (= (try (name "foo") (catch e (ex-kind e))) 'type))
-(assert (= (try (namespace "ns") (catch e (ex-kind e))) 'type))
+; The parts accessors return immutable `[namespace name]` tuples; the namespace
+; slot is an ordinary string or `nil`, and the name slot is always a string.
+(assert (= (symbol-parts 'ns/foo) ["ns" "foo"]))
+(assert (= (symbol-parts 'foo) [nil "foo"]))
+(assert (= (keyword-parts :ns/kw) ["ns" "kw"]))
+(assert (= (keyword-parts :key) [nil "key"]))
+(assert (tuple? (symbol-parts 'foo)))
+(assert (tuple? (keyword-parts :foo)))
+(assert (= (try (put! (symbol-parts 'foo) 0 "x") (catch e (ex-kind e))) 'put))
+
+; Accessors are type-specific: symbol accessors reject keywords and vice versa,
+; and every accessor rejects unrelated values.
+(assert (= (try (symbol-name :k) (catch e (ex-kind e))) 'type))
+(assert (= (try (symbol-namespace :k) (catch e (ex-kind e))) 'type))
+(assert (= (try (symbol-parts :k) (catch e (ex-kind e))) 'type))
+(assert (= (try (keyword-name 's) (catch e (ex-kind e))) 'type))
+(assert (= (try (keyword-namespace 's) (catch e (ex-kind e))) 'type))
+(assert (= (try (keyword-parts 's) (catch e (ex-kind e))) 'type))
+(assert (= (try (symbol-name "foo") (catch e (ex-kind e))) 'type))
+(assert (= (try (keyword-namespace 1) (catch e (ex-kind e))) 'type))
+
+; Each accessor takes exactly one argument.
+(assert (= (try (symbol-name) (catch e (ex-kind e))) 'arity))
+(assert (= (try (keyword-parts :a :b) (catch e (ex-kind e))) 'arity))
+
+; The replaced generic bindings are gone.
+(assert (= (resolve-symbol 'name) nil))
+(assert (= (resolve-symbol 'namespace) nil))
 
 ; `symbol` and `keyword` parse the shared qualification grammar and preserve
 ; the components of existing symbols/keywords.
 (assert (= (symbol "ns/foo") 'ns/foo))
 (assert (= (symbol 'ns/foo) 'ns/foo))
-(assert (= (name (symbol "ns/foo")) "foo"))
+(assert (= (symbol-name (symbol "ns/foo")) "foo"))
 (assert (= (keyword "ns/foo") :ns/foo))
 (assert (= (keyword :ns/foo) :ns/foo))
-(assert (= (namespace (keyword "ns/foo")) "ns"))
+(assert (= (keyword-namespace (keyword "ns/foo")) "ns"))
 (assert (= (symbol "/") '/))
 (assert (= (keyword "ns//") :ns//))
 (assert (= (try (symbol "/foo") (catch e (ex-kind e))) 'cast))
@@ -130,10 +158,13 @@
 (assert (not (eq 'ns/foo 'foo)))
 (assert (not (= 'foo :foo)))
 
-; `name` and `namespace` allocate ordinary (non-interned) strings.
-(assert (= (name 'foo) "foo"))
-(assert (not (eq (name 'foo) (name 'foo))))
-(assert (not (eq (namespace 'ns/foo) (namespace 'ns/foo))))
+; The accessors allocate ordinary (non-interned) strings: content `=` holds
+; while identity `eq` is not promised.
+(assert (= (symbol-name 'foo) "foo"))
+(assert (not (eq (symbol-name 'foo) (symbol-name 'foo))))
+(assert (not (eq (symbol-namespace 'ns/foo) (symbol-namespace 'ns/foo))))
+(assert (= (symbol-parts 'ns/foo) ["ns" "foo"]))
+(assert (not (= (symbol-parts 'foo) (symbol-parts 'ns/foo))))
 
 ; Repr/read round trips preserve the structured components.
 (assert (= (repr 'ns/foo) "ns/foo"))
@@ -260,8 +291,8 @@
 (assert (= (str "a" 1 :k [2]) "a1:k[2]"))
 (assert (= (str :k) ":k"))
 (assert (= (format "%s|%r|%%" "a" "b") "a|\"b\"|%"))
-(assert (= (name :keyword) "keyword"))
-(assert (= (name 'sym) "sym"))
+(assert (= (keyword-name :keyword) "keyword"))
+(assert (= (symbol-name 'sym) "sym"))
 (assert (= (symbol "x") 'x))
 (assert (= (symbol "ns/x") 'ns/x))
 (assert (= (keyword "y") :y))
@@ -808,8 +839,8 @@
 
 ; A symbol's written namespace is preserved verbatim (aliases are not resolved
 ; at read time), while `qualify-symbol` resolves the alias to a full name.
-(assert (= (namespace 'schema/validate) "schema"))
-(assert (= (name 'schema/validate) "validate"))
+(assert (= (symbol-namespace 'schema/validate) "schema"))
+(assert (= (symbol-name 'schema/validate) "validate"))
 (assert (= (qualify-symbol 'schema/validate) 'langsam.schema/validate))
 
 ; `in-ns` switches back at runtime; the next top-level form compiles in `user`.

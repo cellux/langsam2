@@ -509,6 +509,11 @@ C). `swap!`/`inc!`/`dec!` are **macros** over `set!`/`deref`. `throw`, `eval`,
 - Runtime: `throw`, `eval`, `read-string`, `repr`, `str`, `format`, `name`,
   `symbol`, `keyword`, `gensym`, `macroexpand-1`, `macroexpand`, `gc`,
   `require`.
+  - *Superseded (20261218):* the generic `name` native (and the `namespace`
+    native added later) are replaced by six type-specific accessors:
+    `symbol-name`, `symbol-namespace`, `symbol-parts`, `keyword-name`,
+    `keyword-namespace`, and `keyword-parts`. See
+    `docs/20261218-drop-namespace-and-name/`.
 
 ### Core library (Langsam source)
 
@@ -718,8 +723,14 @@ dispatches through it.
 | `Iterable` | `iter` | `iter` |
 | `Iterator` | `deref`, `next` | `deref`, `next` |
 | `Invokable` | `invoke` | calling a value |
-| `Showable` | `repr`, `str`, `name` | `repr`, `str`, `name` |
+| `Showable` † | `repr`, `str` | `repr`, `str` |
 | `Sliceable` | `slice` | `slice` |
+
+> **Superseded (20261218):** `Showable` originally also carried a `name`
+> method dispatching the generic `name` native. It became `repr`/`str` only in
+> the namespaced-symbols milestone, and the generic accessor was later replaced
+> by the six type-specific symbol/keyword accessors. The `†` marks the removed
+> `name` entry.
 
 Built-in types use the Rust fast path; **built-in types are closed to
 built-in-protocol overrides**. The extension table is consulted only for
@@ -1163,6 +1174,9 @@ required before P7).
    deferred to P10 (`Type/new`).
 8. **`Showable` overrides** apply to the `repr`/`str`/`name` natives; internal
    diagnostic `repr` used in error messages is unchanged.
+   *(Superseded (20261218): `Showable` carries only `repr`/`str`, and the
+   generic `name`/`namespace` natives are replaced by the six type-specific
+   symbol/keyword accessors.)*
 
 ---
 
